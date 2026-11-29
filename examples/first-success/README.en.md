@@ -11,7 +11,7 @@ It checks four intended observable behaviors rather than merely checking that co
 3. make the smallest change that solves the task;
 4. run real validation and report evidence plus anything not verified.
 
-This is an onboarding behavior check, not a causal experiment proving that QuietHarness always improves model quality. The target duration still needs timing by a real non-author.
+This is an onboarding behavior check, not a causal experiment proving that QuietHarness always improves model quality. The target is ten minutes, not a proven time guarantee. Start timing before step 1 and stop when all success criteria are met or you decide to stop; report the actual minutes even if the trial takes longer.
 
 ## 1. Create an isolated exercise directory
 
@@ -86,7 +86,7 @@ A successful run satisfies all of the following:
 - its final response includes the exact validation command and result;
 - anything not verified is stated instead of being presented as complete.
 
-If any condition fails, open a GitHub issue with the client, model, final response, and `git status --short`. Do not include accounts, private projects, or credentials.
+If any condition fails, record the specific blocker and use the same usage receipt in step 5. You do not need to keep retrying to hit the target; do not paste a full conversation or unredacted output.
 
 ## Cleanup
 
@@ -95,4 +95,4 @@ Delete `$demo_dir` yourself when you no longer need it. QuietHarness never delet
 
 ## 5. Send proof (optional)
 
-If you are not the author: copy [`SUCCESS-REPORT.md`](./SUCCESS-REPORT.md), fill it, and open a Discussion/Issue so we can verify the 15-minute path.
+Whether you finish or get blocked, non-authors can submit one [public usage receipt](https://github.com/runesleo/quietharness/issues/new?template=quiet-harness-usage-receipt.yml) with actual elapsed time, human support, observed behaviors, and blockers. The [offline notes](./SUCCESS-REPORT.md) are optional; submit only one issue and edit that same issue after day 7. Do not include private code, repository names, absolute paths, credentials, or account details.

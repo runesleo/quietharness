@@ -1,18 +1,24 @@
-# QuietHarness first-success report (template)
+# QuietHarness first-success report (optional offline notes / 可选离线记录)
 
-Copy this file, fill it, and open a GitHub Discussion or Issue titled `first-success: <your client>`.
+Use these notes privately while trying the exercise. When finished or blocked, transfer only public-safe details to the existing [usage receipt](https://github.com/runesleo/quietharness/issues/new?template=quiet-harness-usage-receipt.yml). Submit one issue, then edit that same issue after day 7.
 
-Do **not** paste private prompts, API keys, or proprietary repo paths.
+练习的目标是十分钟，不是已验证的耗时保证。从第 1 步开始前计时，到满足全部成功条件或停止为止，记录实际耗时和人工支持分钟数。不需要另开 Discussion 或重复提交。
+
+The ten-minute target is not a measured guarantee. Start timing before step 1; stop on success or when you decide to stop. Report actual elapsed time and human support.
 
 ```text
-Date (UTC):
-Client: Claude Code | Codex | Cursor
+Client:
 QuietHarness commit/tag:
-Wall-clock minutes (setup → PASS):
-test.sh exit code:
-notes.md preserved? (yes/no + `git diff -- notes.md` summary):
-Anything confusing in the README?
-Would you run this again for a real bug? (yes/no)
+Install scope:
+Completed / blocked:
+Elapsed minutes (before setup → success or stop):
+Human support minutes:
+Observed behaviors (only what you actually saw):
+Biggest friction or blocker:
+Public-safe evidence (optional):
+7-day reuse status (update the same issue later):
 ```
 
-This is the activation proof QuietHarness still needs: at least one non-author completing the exercise without verbal help.
+Do not paste private prompts, full conversations, unredacted terminal output, private code, repository names, absolute paths, credentials or account details. 请勿公开这些敏感内容。
+
+The product gate remains a real non-author completing the exercise without private walkthrough; these notes alone do not establish activation.

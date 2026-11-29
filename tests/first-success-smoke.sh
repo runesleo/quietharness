@@ -44,4 +44,20 @@ if grep -Fq 'notes.md' "$demo_dir/TASK.md" || grep -Fq 'validation command' "$de
   exit 1
 fi
 
+# Both onboarding guides and the offline notes must lead to the same receipt.
+receipt_url='https://github.com/runesleo/quietharness/issues/new?template=quiet-harness-usage-receipt.yml'
+for doc in README.md README.en.md examples/first-success/README.md examples/first-success/README.en.md examples/first-success/SUCCESS-REPORT.md; do
+  grep -Fq "$receipt_url" "$repo_root/$doc" || {
+    echo "FIRST_SUCCESS_SMOKE_FAIL missing canonical usage receipt: $doc" >&2
+    exit 1
+  }
+done
+for doc in examples/first-success/README.md examples/first-success/README.en.md examples/first-success/SUCCESS-REPORT.md; do
+  if grep -Eiq '15[[:space:]]*分钟|15[-[:space:]]*minute' "$repo_root/$doc"; then
+    echo "FIRST_SUCCESS_SMOKE_FAIL conflicting onboarding target: $doc" >&2
+    exit 1
+  fi
+done
+test -f "$repo_root/.github/ISSUE_TEMPLATE/quiet-harness-usage-receipt.yml"
+echo "FIRST_SUCCESS_RECEIPT_CONTRACT_OK"
 echo "FIRST_SUCCESS_SMOKE_OK"

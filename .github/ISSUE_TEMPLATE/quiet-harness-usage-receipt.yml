@@ -59,7 +59,7 @@ body:
     id: elapsed_minutes
     attributes:
       label: 完成或停止前共用多少分钟？ / Minutes until completion or stop
-      description: Enter a whole number. For a blocker, report total time spent before stopping.
+      description: "从练习第 1 步开始前计时，到成功或停止为止。填写实际整数分钟，十分钟只是目标。 Start timing before step 1 and enter actual whole minutes until success or stop; ten minutes is a target, not a guarantee."
       placeholder: "10"
     validations:
       required: true
