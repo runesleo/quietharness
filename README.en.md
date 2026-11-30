@@ -1,26 +1,28 @@
-# QuietHarness · AI One-Person Company
+# QuietHarness — AI One-Person Company OS
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 [中文](README.md) · **English**
 
-> One person, working with AI across research, content, products, and commercial operations. Open-source the system gradually as it proves useful in real work, rather than inventing a virtual company from scratch.
+> Discover opportunities, research information, build products, create content, distribute and learn: an open-source AI one-person company (OPC) system extracted from real work.
 
-This is a living **AI One-Person Company (OPC)** open-source entry point. It brings together reusable capabilities from opportunity discovery, research, written and video content, product development, distribution, business operations, and agent collaboration.
+One person sets goals, makes commercial decisions and retains key approvals. AI handles delegable work. QuietHarness connects reusable execution rules, business tools, workflow experiments and real-world cases into one map, without requiring you to copy my private environment.
 
-You do not need to copy my private operating environment, and this repository does not claim the whole company is autonomously operated. Start with one module: finish a task reliably, identify an opportunity worth investigating, or deliver a piece of evidence-backed content. Combine modules only when your own work requires them.
+![AI one-person company architecture: founder, operating loop, nine business domains, shared reliability and replaceable execution](media/launch-v3/company-map.en.svg)
 
-| What you want to do | Start here |
-|---|---|
-| Understand how the company works | [Company module map and open-source roadmap](docs/ONE-PERSON-COMPANY.en.md) |
-| Make your current agent more reliable | [QuietHarness Core: isolated trial](#try-it-inside-one-isolated-project) |
-| Run a first one-person company workflow | [OPC First Workflow Preview (offline experiment)](examples/opc-first-workflow/README.en.md) |
-| Coordinate tasks, handoffs, and acceptance across agents | [OPC Company Layer (experimental)](labs/opc-company/README.en.md) |
-| Reduce interruptions and preserve cross-tool context | [Attention Inbox](labs/attention-inbox/README.md) · [Chat Export](labs/chat-export/README.md) |
-| Choose real tools for research, content, video, and more | [Business module catalog](docs/ONE-PERSON-COMPANY.en.md#business-modules) |
-| Find reusable methods from real work | [Case index](docs/ONE-PERSON-COMPANY.en.md#case-index) · [Where new work belongs](docs/ONE-PERSON-COMPANY.en.md#where-new-work-belongs) |
+## What you can use it for
 
-**What is public today:** the independently usable Core, several governance labs, and separate business-tool repositories. The complete company composition is a staged open-source effort; see each module's maturity in the catalog. The Git history and installation contract are preserved; the official repository URL is now `runesleo/quietharness`.
+| Need | Start here | Public maturity |
+|---|---|---|
+| Make Claude Code, Codex or Cursor more reliable at completing tasks | [Core: isolated trial](#try-it-inside-one-isolated-project) | Independently installable |
+| Turn an opportunity signal into an evidence-backed research brief and draft | [OPC First Workflow Preview](examples/opc-first-workflow/README.en.md) | Runnable offline experiment |
+| Manage long-running tasks, handoffs, verification and human decisions | [OPC Layer](labs/opc-company/README.en.md) · [Attention Inbox](labs/attention-inbox/README.md) · [Chat Export](labs/chat-export/README.md) | Labs / examples |
+| Read social content, long videos and podcasts, produce research and video | [Business tool catalog](docs/ONE-PERSON-COMPANY.en.md#business-modules) | Independent open-source repositories |
+| Understand how nine domains fit together, with cases and an opening roadmap | [Full company map](docs/ONE-PERSON-COMPANY.en.md) · [Case index](docs/ONE-PERSON-COMPANY.en.md#case-index) | Architecture / staged opening |
+
+**Start with one real problem.** Try the Core or run the offline business workflow without installing the other modules. Independent tools follow their own repository instructions. Complete company-level scheduling, commercial and user operations are still being opened in stages; this is not a one-click autonomous company.
+
+The Git history and installation contract are preserved; the official URL is `runesleo/quietharness`. [Where new work belongs](docs/ONE-PERSON-COMPANY.en.md#where-new-work-belongs).
 
 ---
 

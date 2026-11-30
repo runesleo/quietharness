@@ -1,26 +1,28 @@
-# QuietHarness · AI 一人公司操作系统
+# QuietHarness — AI 一人公司操作系统
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 **中文** · [English](README.en.md)
 
-> 一个人，借助 AI 经营研究、内容、产品与商业化。把实际工作中验证过的系统逐步开源，而不是从头设计一家虚拟公司。
+> 从发现机会、研究信息，到开发产品、生产内容、分发与反馈：一套从真实工作中持续提炼的 AI 一人公司（OPC）开源体系。
 
-这是一个持续建设的 **AI 一人公司（One-Person Company / OPC）** 开源总入口。我把机会发现、信息研究、文字和视频生产、产品开发、分发增长、业务运营以及 Agent 协作中的可复用能力逐步整理出来。
+一个人负责目标、商业判断和关键授权，让 AI 承担可委派的工作。QuietHarness 把可复用的执行规则、业务工具、工作流实验和真实案例连接成一张地图；不要求你复制我的私人环境。
 
-不是要求你复制我的私人运行环境，也不是宣称整个公司已经能够无人值守。你可以从一个模块开始：可靠地完成一个任务、发现一条值得研究的机会，或交付一份有事实依据的内容，再按自己的需求组合。
+![AI 一人公司架构全景：创始人、经营循环、九类业务、可靠性基础及可替换的执行层](media/launch-v3/company-map.zh.svg)
 
-| 你想做什么 | 从这里开始 |
-|---|---|
-| 看懂整家公司如何工作 | [AI 一人公司模块地图与开源路线](docs/ONE-PERSON-COMPANY.md) |
-| 让正在使用的 Agent 更可靠 | [QuietHarness Core：隔离试用](#先在一个隔离项目试用) |
-| 跑通第一条一人公司业务闭环 | [OPC First Workflow Preview（离线实验）](examples/opc-first-workflow/README.md) |
-| 管理多 Agent 的任务、接力与验收 | [OPC Company Layer（实验）](labs/opc-company/README.md) |
-| 减少无效打扰、沉淀跨工具上下文 | [Attention Inbox](labs/attention-inbox/README.md) · [Chat Export](labs/chat-export/README.md) |
-| 选择研究、内容、视频等真实业务工具 | [开源业务模块目录](docs/ONE-PERSON-COMPANY.md#业务模块) |
-| 从真实工作经验找到可复用的方法 | [案例索引](docs/ONE-PERSON-COMPANY.md#案例索引) · [新成果归属](docs/ONE-PERSON-COMPANY.md#新成果归到哪里) |
+## 你可以拿它做什么
 
-**目前已经公开的**是可独立试用的 Core、若干治理实验和独立业务仓库；完整公司级组合仍按模块逐步开放。各模块成熟度见目录。Git 历史和现有安装契约保持不变；官方仓库地址已更新为 `runesleo/quietharness`。
+| 需求 | 入口 | 公开成熟度 |
+|---|---|---|
+| 让 Claude Code、Codex 或 Cursor 更可靠地完成任务 | [Core：隔离试用](#先在一个隔离项目试用) | 可独立安装 |
+| 从机会信号走到有证据的研究简报与待审内容 | [OPC First Workflow Preview](examples/opc-first-workflow/README.md) | 可运行离线实验 |
+| 管理长期任务、交接、验收和人工决策 | [OPC Layer](labs/opc-company/README.md) · [Attention Inbox](labs/attention-inbox/README.md) · [Chat Export](labs/chat-export/README.md) | 实验 / 示例 |
+| 读取社交内容、长视频与播客，生产研究和视频 | [业务工具目录](docs/ONE-PERSON-COMPANY.md#业务模块) | 独立开源仓库 |
+| 理解九类业务的组合方式、案例与后续开放路线 | [完整公司能力地图](docs/ONE-PERSON-COMPANY.md) · [案例索引](docs/ONE-PERSON-COMPANY.md#案例索引) | 架构 / 分阶段开放 |
+
+**先选一个真实问题。** 可以直接试用 Core，或运行离线业务闭环，不必安装其他模块。独立业务工具按各自仓库文档使用；完整公司级调度、商业与用户运营仍在分阶段开放，当前不是一键搭建的自主公司。
+
+Git 历史与现有安装契约保持不变；官方地址为 `runesleo/quietharness`。[新成果如何持续归入这里](docs/ONE-PERSON-COMPANY.md#新成果归到哪里)。
 
 ---
 
