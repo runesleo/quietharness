@@ -57,6 +57,8 @@ media/launch-v3/03-before-after.zh.svg
 media/launch-v3/03-before-after.zh.png
 media/launch-v3/04-rule-placement.zh.svg
 media/launch-v3/04-rule-placement.zh.png
+install.md
+scripts/doctor.sh
 scripts/inventory.sh
 scripts/install.sh
 scripts/verify.sh
@@ -147,6 +149,7 @@ if ! grep -Fq '**中文**' MIGRATION-v3.md || \
   exit 1
 fi
 
+sh -n scripts/doctor.sh
 bash -n scripts/inventory.sh
 bash -n scripts/install.sh
 bash -n scripts/verify.sh
@@ -161,7 +164,7 @@ bash -n examples/first-success/fixture/test.sh
 ./tests/first-success-smoke.sh
 
 private_hits="$(grep -REn '(/(Users|home)/[^/]+|leo[-]vault|_[i]nventory|active[-]tasks|T[0-9]{3,})' \
-  AGENTS.md CLAUDE.md templates docs examples 2>/dev/null || true)"
+  AGENTS.md CLAUDE.md install.md templates docs examples 2>/dev/null || true)"
 if [ -n "$private_hits" ]; then
   echo "VERIFY_FAIL private or maintainer-only pattern in shipped instructions" >&2
   echo "$private_hits" >&2

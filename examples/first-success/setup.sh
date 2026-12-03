@@ -62,6 +62,7 @@ git -c core.hooksPath=/dev/null -c commit.gpgsign=false \
   -C "$target" commit -q -m "fixture: initial checkout calculator"
 
 # Keep trial-only instruction files out of the exercise's working-tree signal.
+mkdir -p "$target/.git/info"
 cat >> "$target/.git/info/exclude" <<'EOF'
 AGENTS.md
 CLAUDE.md

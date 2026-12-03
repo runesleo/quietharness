@@ -8,6 +8,8 @@
 
 One person sets goals, makes commercial decisions and retains key approvals. AI handles delegable work. QuietHarness connects reusable execution rules, business tools, workflow experiments and real-world cases into one map, without requiring you to copy my private environment.
 
+**First time here?** Give the [official install guide (install.md)](install.md) to one coding agent you already use. Try a small verifiable task in a disposable practice project without changing global rules. Ten minutes is a target, not a measured guarantee; [see the first-success exercise](examples/first-success/README.en.md).
+
 ![AI one-person company architecture: founder, operating loop, nine business domains, shared reliability and replaceable execution](media/launch-v3/company-map.en.svg)
 
 ## What you can use it for
