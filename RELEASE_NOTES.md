@@ -1,24 +1,24 @@
-# QuietHarness — next release candidate / 下一次发行候选
+# QuietHarness v3.2.0
 
-Version and date are pending the final release gate. / 版本及日期以最终发行门为准。
+[English release notes](RELEASE_NOTES.en.md)
 
-The previous published release is [v3.1.0](https://github.com/runesleo/quietharness/releases/tag/v3.1.0). Its release history is retained at that tag. The canonical repository is now `runesleo/quietharness`.
+QuietHarness 的官方仓库是 `runesleo/quietharness`。上一版的发行记录见 [v3.1.0](https://github.com/runesleo/quietharness/releases/tag/v3.1.0)。
 
-## Start here / 从这里开始
+## 开始试用
 
-- [AI agent install guide](install.md): one existing Claude Code, Codex or Cursor client; one disposable practice project; read-only prerequisite discovery and project dry-run before apply.
-- [中文首次成功练习](examples/first-success/README.md) · [English first-success exercise](examples/first-success/README.en.md). Ten minutes is a target, not a measured guarantee or proof of model improvement.
-- [Optional usage receipt](https://github.com/runesleo/quietharness/issues/new?template=quiet-harness-usage-receipt.yml): actual elapsed time, support, observed behaviors and blockers; do not submit private code or credentials.
+- 把 [安装指南](install.md) 交给已有的 Claude Code、Codex 或 Cursor，任选一个客户端。先只读检查依赖和预演安装，再在一次性练习目录内应用规则。
+- 根据 [首次成功练习](examples/first-success/README.md) 完成一个小任务。十分钟是目标，实际记录完成所需时间。
+- 试用后可以提交一份[使用回执](https://github.com/runesleo/quietharness/issues/new?template=quiet-harness-usage-receipt.yml)，记录耗时、是否需要帮助、观察结果和卡点。回执只包含可以公开的证据。
 
-## Included / 本次范围
+## 本次新增
 
-- Offline OPC First Workflow Preview: fictional opportunity, research brief, unpublished draft, process handoff and simulated founder decision. [中文](examples/opc-first-workflow/README.md) · [English](examples/opc-first-workflow/README.en.md).
-- Optional strict-proof checks local artifact SHA256 and downstream handoff binding; default declaration-only mode remains compatible. Neither certifies external facts, model identity or publication authority.
-- Optional public AGENTS examples and experimental session hooks are not installed by default.
-- New agent-facing guide and read-only prerequisite discovery do not install clients, inspect credentials or change global rules.
+- [离线 OPC 业务闭环示例](examples/opc-first-workflow/README.md) 用虚构机会演示研究、待审草稿、进程接力及模拟决策。
+- 可选的严格验收会检查本地产物的 SHA-256 与下游交接的绑定关系。原有声明检查模式保持兼容。外部事实、模型身份和发布授权各有独立的验证方式。
+- 公开 AGENTS 示例和实验性的会话钩子供按需使用。
+- 安装指南、只读前置自检和隔离练习共同覆盖首次使用。练习在自己的 Git 目录内初始化，按指南在本地工作区运行。
 
-## Compatibility, privacy and verification / 兼容、隐私与验收
+## 兼容性、隐私与验证
 
-The existing project-scoped installer and Core are unchanged by this onboarding update. The installer still rejects project-path symlink escapes, preserves recovery backups when rollback cannot restore files, and performs no network, credential, account, scheduler, production or publication operations. The exercise and offline OPC example use fictional data. The offline example requires no API key after source acquisition. Installer acceptance does not establish successful AI task completion or human adoption.
+项目级安装器继续拒绝通过符号链接写入项目目录之外。自动回滚无法恢复文件时，会保留恢复副本并告知路径。安装只写入所选范围，使用现有客户端和账号权限。练习与离线 OPC 示例均使用虚构数据，获取源码后可直接运行离线示例。
 
-Before release, run `./scripts/verify.sh`, independently review the final exact tree, and complete one real client-driven first-success exercise. These are open release gates until actual evidence confirms them.
+仓库验证运行 `./scripts/verify.sh`。首用结果以一次真实客户端练习、独立检查所用的文件和测试为准。真人采用请通过公开使用回执观察。

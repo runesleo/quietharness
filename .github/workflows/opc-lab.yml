@@ -17,6 +17,7 @@ on:
       - 'install.md'
       - 'install.en.md'
       - 'RELEASE_NOTES.md'
+      - 'RELEASE_NOTES.en.md'
       - 'examples/first-success/**'
       - 'README.md'
       - 'README.en.md'
