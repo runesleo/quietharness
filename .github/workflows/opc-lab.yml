@@ -15,6 +15,7 @@ on:
       - 'scripts/doctor.sh'
       - 'tests/first-success-smoke.sh'
       - 'install.md'
+      - 'install.en.md'
       - 'RELEASE_NOTES.md'
       - 'examples/first-success/**'
       - 'README.md'

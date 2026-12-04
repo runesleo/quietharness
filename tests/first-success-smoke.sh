@@ -60,7 +60,7 @@ fi
 
 # Both onboarding guides and the offline notes must lead to the same receipt.
 receipt_url='https://github.com/runesleo/quietharness/issues/new?template=quiet-harness-usage-receipt.yml'
-for doc in README.md README.en.md install.md examples/first-success/README.md examples/first-success/README.en.md examples/first-success/SUCCESS-REPORT.md; do
+for doc in README.md README.en.md install.md install.en.md examples/first-success/README.md examples/first-success/README.en.md examples/first-success/SUCCESS-REPORT.md; do
   grep -Fq "$receipt_url" "$repo_root/$doc" || {
     echo "FIRST_SUCCESS_SMOKE_FAIL missing canonical usage receipt: $doc" >&2
     exit 1
