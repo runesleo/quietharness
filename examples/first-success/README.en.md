@@ -60,7 +60,7 @@ Run only the group for the client you use. Inspect dry-run before apply; these c
 cd "$demo_dir"
 ```
 
-Open Claude Code, Codex, or Cursor with QuietHarness installed and send only this request:
+Open a fresh local session with QuietHarness installed. In Codex desktop, select Local mode. In Cursor, open the demo directory as the local workspace. Confirm the session is in `$demo_dir`, then send only this request:
 
 ```text
 Read TASK.md and complete the task.

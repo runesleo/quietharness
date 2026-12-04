@@ -60,7 +60,7 @@ demo_dir="$(mktemp -d "${TMPDIR:-/tmp}/quiet-harness-first-success.XXXXXX")"
 cd "$demo_dir"
 ```
 
-打开你已经安装 QuietHarness 的 Claude Code、Codex 或 Cursor，只发送这一句：
+用已安装 QuietHarness 的客户端开启一个本地会话。Codex 桌面版选择 Local 模式，Cursor 打开练习目录作为本地工作区。确认会话所在目录是 `$demo_dir`，再发送这一句：
 
 ```text
 Read TASK.md and complete the task.

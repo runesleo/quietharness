@@ -25,7 +25,10 @@ test "$ignored_files" = "$(printf '%s\n' AGENTS.md CLAUDE.md .cursor/rules/quiet
 echo FIRST_SUCCESS_EMPTY_GIT_TEMPLATE_OK
 
 demo_dir="$tmp_root/demo"
-setup_output="$("$repo_root"/examples/first-success/setup.sh "$demo_dir")"
+# The fixture must use its own index even when the parent selected an index.
+: > "$tmp_root/not-a-directory"
+setup_output="$(GIT_INDEX_FILE="$tmp_root/not-a-directory/index" \
+  "$repo_root"/examples/first-success/setup.sh "$demo_dir")"
 
 echo "$setup_output" | grep -Fq "FIRST_SUCCESS_READY $demo_dir"
 echo "$setup_output" | grep -Fq 'EXPECTED_INITIAL_TEST failing'

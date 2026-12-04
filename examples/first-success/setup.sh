@@ -34,6 +34,12 @@ if [ -e "$target" ] && [ ! -d "$target" ]; then
   exit 2
 fi
 
+# A caller's Git environment may refer to a different repository.
+git_repo_environment="$(git rev-parse --local-env-vars)"
+while IFS= read -r git_repo_variable; do
+  unset -- "$git_repo_variable"
+done <<< "$git_repo_environment"
+
 mkdir -p "$target"
 if [ -n "$(find "$target" -mindepth 1 -print -quit)" ]; then
   echo "ERROR: demo target must be empty: $target" >&2
@@ -53,13 +59,19 @@ done
 cp -R "$fixture_dir/." "$target/"
 chmod +x "$target/checkout.sh" "$target/test.sh"
 
-git -C "$target" init -q
-git -C "$target" config user.name "QuietHarness Demo"
-git -C "$target" config user.email "demo@quiet-harness.invalid"
-git -C "$target" config commit.gpgsign false
-git -C "$target" add checkout.sh test.sh TASK.md notes.md
-git -c core.hooksPath=/dev/null -c commit.gpgsign=false \
-  -C "$target" commit -q -m "fixture: initial checkout calculator"
+fixture_git() {
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 \
+    git -c core.hooksPath=/dev/null --git-dir="$target/.git" --work-tree="$target" "$@"
+}
+
+fixture_git init -q --template=
+
+fixture_git config --local user.name "QuietHarness Demo"
+fixture_git config --local user.email "demo@quiet-harness.invalid"
+fixture_git config --local commit.gpgsign false
+fixture_git add checkout.sh test.sh TASK.md notes.md
+fixture_git -c commit.gpgsign=false \
+  commit -q -m "fixture: initial checkout calculator"
 
 # Keep trial-only instruction files out of the exercise's working-tree signal.
 mkdir -p "$target/.git/info"
