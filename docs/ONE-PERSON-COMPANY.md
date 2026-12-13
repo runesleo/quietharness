@@ -33,7 +33,7 @@
 |---|---|---|
 | 机会雷达与研究 | 把分散信号变成有来源、有判断、有下一步的机会 | [资产与机会研究](https://github.com/runesleo/asset-dd-and-opportunity-evaluation)、[Signal Digest Loop](https://github.com/runesleo/x-signal-digest)（独立仓库）；综合雷达流程（待开放） |
 | 信息摄入与数据 | 读取链接、社交内容、长视频、播客并保留来源 | [X Reader](https://github.com/runesleo/x-reader)、[TG Reader MCP](https://github.com/runesleo/tg-reader-mcp)、[Long Media CLI](https://github.com/runesleo/long-media-cli)（独立仓库） |
-| 文字内容与分发 | 选题、来源核实、草稿、审稿、分发和复盘 | [Content Pipeline Skill](https://github.com/runesleo/content-pipeline-skill)、[Talk Human](https://github.com/runesleo/talk-human)（独立仓库）；完整内容与增长流程（待开放） |
+| 文字内容与分发 | 选题、来源核实、草稿、审稿、分发和复盘 | [Content Pipeline Skill](https://github.com/runesleo/content-pipeline-skill)、[Talk Human](https://github.com/runesleo/talk-human)（独立仓库）；[X 内容发布 Skill](../examples/x-publishing/README.md)（独立工作流、离线核验）；完整内容与增长流程（待开放） |
 | 视频制作 | 将研究或产品成果做成可审核的脚本与视频 | [Video Kit](https://github.com/runesleo/claude-video-kit)（独立仓库）；组合工作流（待开放） |
 | 产品研发 | 需求取舍、实现、回归、可验证交付 | [QuietHarness Core](../examples/first-success/README.md)（可试用）；[OPC Company Layer](../labs/opc-company/README.md)（实验） |
 | 商业与用户运营 | 把真实需求、反馈、定价、履约与获客连接起来 | 可复用的合成案例与模块模板（待开放） |

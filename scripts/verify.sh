@@ -162,6 +162,7 @@ bash -n examples/first-success/fixture/test.sh
 ./tests/inventory-smoke.sh
 ./tests/install-smoke.sh
 ./tests/first-success-smoke.sh
+python3 -B examples/x-publishing/test.py
 
 private_hits="$(grep -REn '(/(Users|home)/[^/]+|leo[-]vault|_[i]nventory|active[-]tasks|T[0-9]{3,})' \
   AGENTS.md CLAUDE.md install.md templates docs examples 2>/dev/null || true)"

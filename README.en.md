@@ -20,6 +20,7 @@ One person sets goals, makes commercial decisions and retains key approvals. AI 
 | Turn an opportunity signal into an evidence-backed research brief and draft | [OPC First Workflow Preview](examples/opc-first-workflow/README.en.md) | Runnable offline experiment |
 | Manage long-running tasks, handoffs, verification and human decisions | [OPC Layer](labs/opc-company/README.en.md) · [Attention Inbox](labs/attention-inbox/README.md) · [Chat Export](labs/chat-export/README.md) | Labs / examples |
 | Read social content, long videos and podcasts, produce research and video | [Business tool catalog](docs/ONE-PERSON-COMPANY.en.md#business-modules) | Independent open-source repositories |
+| Schedule an approved X post and verify the receipt | [X publishing skill](examples/x-publishing/README.en.md) | Standalone workflow and offline comparator; live submission requires an authorized publisher |
 | Understand how nine domains fit together, with cases and an opening roadmap | [Full company map](docs/ONE-PERSON-COMPANY.en.md) · [Case index](docs/ONE-PERSON-COMPANY.en.md#case-index) | Architecture / staged opening |
 
 **Start with one real problem.** Try the Core or run the offline business workflow without installing the other modules. Independent tools follow their own repository instructions. Complete company-level scheduling, commercial and user operations are still being opened in stages; this is not a one-click autonomous company.
