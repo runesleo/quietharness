@@ -21,6 +21,7 @@
 | 管理长期任务、交接、验收和人工决策 | [OPC Layer](labs/opc-company/README.md) · [Attention Inbox](labs/attention-inbox/README.md) · [Chat Export](labs/chat-export/README.md) | 实验 / 示例 |
 | 读取社交内容、长视频与播客，生产研究和视频 | [业务工具目录](docs/ONE-PERSON-COMPANY.md#业务模块) | 独立开源仓库 |
 | 将已审 X 正文排期并核验回执 | [X 内容发布 Skill](examples/x-publishing/README.md) | 独立工作流与离线比较器；真实提交需已有获准发布器 |
+| 审视 AI 项目、验证精简机会 | [System Evolution Skill](examples/system-evolution/README.md) | 独立手动调用试用版；首轮只读 |
 | 理解九类业务的组合方式、案例与后续开放路线 | [完整公司能力地图](docs/ONE-PERSON-COMPANY.md) · [案例索引](docs/ONE-PERSON-COMPANY.md#案例索引) | 架构 / 分阶段开放 |
 
 **先选一个真实问题。** 可以直接试用 Core，或运行离线业务闭环，不必安装其他模块。独立业务工具按各自仓库文档使用；完整公司级调度、商业与用户运营仍在分阶段开放，当前不是一键搭建的自主公司。
