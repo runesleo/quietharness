@@ -295,13 +295,22 @@ These checks prove that installation and repository contracts are repeatable; th
 
 ## Roadmap
 
-The current productization sequence is deliberately small:
+Help a first-time user complete one task safely without a walkthrough from the author.
 
-1. one non-author completes first success without a private walkthrough;
-2. real failure points shorten setup, recovery, or acceptance;
-3. expand to three users, repeat use, and one third-party integration.
+### Now
 
-Future features should still come from repeated real use or observable external adoption, not from a desire to make the repository look more complete.
+- [ ] Have one independent user follow the first exercise in an isolated project and retain the result, checks and recovery steps.
+- [ ] Fix the first observed blocker and repeat in a clean environment. Check that the user can recover or exit unaided.
+
+Verify the same revision against these checks. Where a candidate already exists, test it before starting another implementation.
+
+### Next
+
+Expand to three independent users and check for repeat use one week later.
+
+### Later
+
+Validate a third-party integration once there is evidence of repeat use.
 
 ## About
 
