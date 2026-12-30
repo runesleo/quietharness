@@ -15,7 +15,7 @@
 ```bash
 cd labs/chat-export
 
-# 1. 只看会导出多少，不写任何文件
+# 1. 预览导出数量，不写 Markdown 或水位文件
 python3 scripts/export_all.py --dry-run
 
 # 2. 真正导出到 ~/.local/share/chat-export/<来源>/
@@ -24,6 +24,8 @@ python3 scripts/export_all.py
 # 3. 查一下
 rg -l "上次那个部署问题" ~/.local/share/chat-export
 ```
+
+即使使用 `--dry-run`，SQLite 读取 WAL 模式的源数据库时也可能在旁边创建 `-wal` 和 `-shm` 文件。
 
 重复运行只处理有变化的会话（按文件修改时间和大小记水位），可以放进你自己的定时任务。`--full` 忽略水位全部重导。
 
@@ -36,7 +38,10 @@ rg -l "上次那个部署问题" ~/.local/share/chat-export
 | Cursor | App：`globalStorage/state.vscdb`；CLI：`~/.cursor/chats/*/*/store.db` | `scripts/export_cursor.py` |
 | Grok Bot（macOS 桌面 App） | `~/Library/Application Support/Grok Bot/sand-client-persistence/*.blob` | `scripts/export_grok.py` |
 
-本机没有的来源会自动跳过。每个脚本都能用 `--help` 查看参数，路径都可以覆盖，`--dest` 改输出目录。
+本机没有的来源会自动跳过。运行 `python3 scripts/export_all.py --help` 只看参数，不执行导出。参数写错会报错退出。
+
+- `export_all.py --dest ROOT` 指定父目录，四个来源分别写到 `ROOT/claude`、`ROOT/codex`、`ROOT/cursor`、`ROOT/grok`。显式指定的根目录和这四个子目录都不能是符号链接。单独运行某个导出脚本时，`--dest` 直接指定该来源的目录。
+- `export_all.py --json` 在标准输出只打印一个 JSON 对象，包含导出选项、输出根目录、各来源的摘要和退出码。各来源的标准错误输出会照常显示，并在非空时写入该来源的 `stderr` 字段。任一来源失败，脚本以非零状态退出。
 
 ## 留什么、丢什么
 
@@ -70,4 +75,4 @@ python3 labs/chat-export/tests/run.py
 
 ## English summary
 
-Exports local Claude Code, Codex, Cursor and Grok Bot (macOS app) chat history to one Markdown file per conversation under `~/.local/share/chat-export/`, so any agent can search past conversations with `rg` or a full-text index. Stdlib-only, read-only, incremental, with best-effort credential redaction. Run `python3 scripts/export_all.py --dry-run` first. Chat logs are retrieval hints, not the source of truth.
+Exports local Claude Code, Codex, Cursor and Grok Bot (macOS app) chat history to one Markdown file per conversation under `~/.local/share/chat-export/`, so any agent can search past conversations with `rg` or a full-text index. Stdlib-only, read-only, incremental, with best-effort credential redaction. Run `python3 scripts/export_all.py --dry-run` first. This skips Markdown and watermark writes, though SQLite reads may create sidecar files. Chat logs are retrieval hints, not the source of truth.
