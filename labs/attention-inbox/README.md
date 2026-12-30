@@ -66,6 +66,38 @@ python3 scripts/inbox.py digest - --min-severity high --json < fixtures/events.j
 - `--json` is an alias for `--format json`. It prints one UTF-8 JSON object containing `status`, `counts` (including `filtered_out`), `suppressed_by_reason`, `action_required`, `risk_alerts`, `suppressed`, and `invalid`.
 - Invalid lines keep their 1-based line numbers; read or UTF-8 failures are recorded in top-level `errors`. Any error preserves earlier results and exits 1.
 
+## 用 `diff` 比较两份快照
+
+在 `labs/attention-inbox` 下运行。以下示例中的任务和时间均为合成数据。第一个文件是旧快照，第二个是新快照。任一快照可用 `-` 从标准输入读取，但不能同时指定两个 `-`。命令只读，报告写到标准输出。
+
+```bash
+python3 scripts/inbox.py diff fixtures/events.jsonl examples/adapter-output.jsonl \
+  --now 2026-10-08T12:00:00Z --format markdown
+python3 scripts/inbox.py diff fixtures/events.jsonl examples/adapter-output.jsonl \
+  --now 2026-10-08T12:00:00Z --sla-hours 12 --sla-hours-by-severity critical=1,high=4 \
+  --json --fail-on-new --fail-on-overdue
+```
+
+每份快照独立沿用 `batch` 的校验、去重和分类规则。同一 `dedupe_key` 和 `source_revision` 只取第一条有效记录。版本可以是字符串或哈希，因此按文件顺序取去重后的最后一条记录。请把更新放在旧版本之后。最后一条为 `SUPPRESS` 时，该键不再需要关注。
+
+按 `dedupe_key` 对齐两份快照中的 `ACTION_REQUIRED` 和 `RISK_ALERT`。每个键只进入一个变化分组。
+
+- `new` 和 `resolved` 分别表示只在新快照或只在旧快照中需要关注，包括从静默转为提醒或因完成而静默。
+- 风险转为待决策记为 `escalated`，反向记为 `deescalated`。分类不变时，按严重程度的升降判断升级或降级。
+- 分类和严重程度都没变时，摘要、决策门标识或问题有变化记为 `changed`，否则记为 `unchanged`。仅版本或时间变化不会触发 `changed`。
+
+新快照中仍需关注的事项按 `--now` 减去当前记录的 `occurred_at` 计算等待小时数。默认使用当前 UTC 时间。未来时间按 0 小时计算，无法解析的时间单列在 `unknown_age`，不判超时。各组先按严重程度从高到低，再按等待时间从长到短（未知排最后），最后按键排序。已解决项用旧记录排序。
+
+`--now` 和 `occurred_at` 共用以下时间格式，数字均为 ASCII。合成示例 `20300101T120000+0800` 与 `2030-01-01T04:00:00Z` 表示同一时刻。
+
+- 日期为 `YYYY-MM-DD` 或 `YYYYMMDD`。仅有日期时按 UTC 零点计算。
+- 日期后可用大写 `T` 或一个空格接时间，格式为 `HH:MM`、`HH:MM:SS`、`HHMM` 或 `HHMMSS`。秒后可用小数点或逗号接 1 至 6 位小数，超出微秒精度即无效。
+- 时间后可接大写 `Z`、`±HH`、`±HHMM` 或 `±HH:MM`，省略时区按 UTC 处理。时间和偏移量的小时均为 00–23，分、秒为 00–59。日期及转换后的 UTC 时间必须有效。无效的 `--now` 会报参数错误，无效的事件时间归入 `unknown_age`。
+
+SLA 默认 24 小时。`--sla-hours` 统一设置，`--sla-hours-by-severity` 覆盖指定级别，均须为有限正数。每个级别只能指定一次。按精确时长比较，严格超过 SLA 才列入 `overdue`，恰好相等不超时。仅展示时舍入，极短的超时时长在文本和 Markdown 中以微秒显示，JSON 仍以小时表示。两个时长分组可与变化分组重叠。
+
+默认输出文本。`--format markdown` 转义事件字段中的 Markdown 和 HTML 标记。`--json` 等同于 `--format json`，即使重复指定 `--format` 也不能与其他格式混用。JSON 包含 `status`、`now`、`counts`、各组列表、带输入名和从 1 开始行号的 `invalid`，以及文件读取或编码错误 `errors`。输入有误时报告仅反映已读取的有效记录，退出码为 1，请先修复输入再判断变化。参数错误也返回 1。输入有效时默认返回 0，指定的 `--fail-on-new` 或 `--fail-on-overdue` 条件命中时，输出完整报告后返回 1。
+
 ## Built-in adapters with `adapt`
 
 `adapt` reads an existing checklist or OPC task artifact and emits schema-valid `AttentionEvent` JSONL to stdout, ready to pipe into `batch` or `digest`. Use `set -o pipefail` in Bash so upstream adapter errors are not masked by the downstream reader.
