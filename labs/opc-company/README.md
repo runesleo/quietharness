@@ -79,6 +79,18 @@ python3 tests/run.py
 
 以上 fixture 路径都相对于 `labs/opc-company`。如果 Agent 从仓库根目录执行，应先 `cd labs/opc-company`，或自行补齐路径前缀。
 
+## 输入错误与 JSON 输出
+
+五个子命令都支持 `--json`，可放在子命令名之后或参数末尾，例如 `python3 scripts/opc.py status examples/synthetic-company --json`。stdout 只输出一个 JSON 对象，包含 `command`、`ok`、`exit_code` 和按行保存原 stdout 的 `messages`，stderr 为空。成功时，`status` 另附 `status` 对象，`verify` 另附 `scope`（默认 `declarations_only`）。
+
+`--` 之后的 `--json` 作为位置参数处理。启用 `--json` 时，缺少必填参数或使用未知选项会返回 `2`，JSON 中的 `error` 为 `usage_error`。`--help` 仍显示帮助文本。纯文本会转义输出编码无法表示的字符。
+
+输入错误返回 `1`。单个 JSON 文件上限为 16 MiB，严格验收时产物按块计算摘要。常见原因有 `not_found`、`not_a_file`、`unreadable_json:<异常类名>` 和 `not_an_object`。
+
+- `lint` 输出 `OPC_LINT_ERROR <path>:<reason>`。显式指定的文件必须是对象。递归扫描时，只有扫描根目录本身或其子目录名为 `tasks` 时，才要求该目录下的 JSON 都是任务对象，其他位置的非任务 JSON 只计入文件数。无法读取或解析的 JSON 都会报错。扫描时无法读取的目录会触发 `unreadable_directory`。
+- `status` 输出 `OPC_STATUS_ERROR <path>:<reason>`。公司路径或其 `tasks/` 缺失或不是目录时，使用公司路径和 `company_not_found` 或 `tasks_dir_not_found`。任务缺少字符串类型的 `id` 时报告 `missing_id`。活跃任务的 `owner` 缺失时按 `null` 处理，有限数字原样保留。非有限数字、数组、对象或无法一起排序的值会触发 `invalid_owner`。空的 `tasks/` 目录仍返回 `0`，任务数为零。
+- `verify`、`failover` 和 `continuation` 用输入参数名标明出错文件，例如 `OPC_VERIFY_REJECT receipt_unreadable_json:JSONDecodeError`、`OPC_FAILOVER_REJECT before_not_found` 和 `OPC_CONTINUATION_REJECT after_not_an_object`。
+
 ## 验收强度
 
 默认 `verify --task ... --receipt ...` **只检查声明字段**，为兼容旧调用方，其 stdout 仍为 `OPC_VERIFY_PASS`，stderr 标明 `OPC_VERIFY_SCOPE declarations_only`。它不能证明产物文件真实存在、摘要匹配或交接确认属于同一任务；不得把这个结果当成实际交付完成。
