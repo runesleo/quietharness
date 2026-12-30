@@ -8,7 +8,7 @@
 
 同时用好几家 AI 时，聊天记录各存各的：Claude Code 是 jsonl，Codex 是 rollout 文件加 SQLite，Cursor 是两个 SQLite 库，Grok Bot 是 App 里的二进制 blob。你在 Claude 里讨论过的东西，Codex 查不到；换一家 AI，上下文就断了。
 
-这个模块只做一件事：把它们统一成同一种 Markdown，放进同一个目录。之后用什么检索都行：`rg`、qmd、Obsidian，或者让 Agent 直接读。
+这个模块把它们统一成同一种 Markdown，放进同一个目录。可以直接用自带的搜索脚本筛选会话、摘录原文，也可以用 `rg`、qmd、Obsidian，或者让 Agent 直接读。
 
 ## 先试一次
 
@@ -28,6 +28,37 @@ rg -l "上次那个部署问题" ~/.local/share/chat-export
 即使使用 `--dry-run`，SQLite 读取 WAL 模式的源数据库时也可能在旁边创建 `-wal` 和 `-shm` 文件。
 
 重复运行只处理有变化的会话（按文件修改时间和大小记水位），可以放进你自己的定时任务。`--full` 忽略水位全部重导。
+
+## 搜索和摘录
+
+在 `labs/chat-export` 下运行 `scripts/search.py`（Python 3.9+，仅标准库）。它只读已导出的 Markdown，结果打印到标准输出，不建索引、不更新水位、也不打开源数据库。默认目录是 `~/.local/share/chat-export`，可用 `--root` 或 `--dest` 改成自己的归档目录。根路径不能包含符号链接。扫描时跳过符号链接、无法读取或无法识别的文件，并在摘要中报告数量。
+
+下面的关键词、日期和项目名均为虚构示例。
+
+```bash
+# 看整个归档，或只统计符合条件的会话
+python3 scripts/search.py --stats
+python3 scripts/search.py --root ~/demo-archive --source claude,codex --stats 部署
+
+# 找到同一会话中讨论过部署和回滚的记录
+python3 scripts/search.py 部署 回滚
+python3 scripts/search.py --regex '回滚|rollback'
+
+# 只看某项目里 AI 给出的回复
+python3 scripts/search.py --source cursor --since 2026-10-01 --until 2026-10-31 --cwd demo --role assistant 回滚
+
+# 输出带原文摘录的 Markdown，或供程序处理的单个 JSON 对象
+python3 scripts/search.py --format markdown --limit 5 --context-chars 240 回滚
+python3 scripts/search.py --json --limit 0 --source grok 部署
+```
+
+- 不给关键词时列出会话。多个词须在同一会话中全部出现，可以分散在不同轮次。默认按字面搜索，忽略大小写。用 `--case-sensitive` 区分大小写，或用 `--regex` 把每个词当作独立正则表达式。
+- `--role all` 搜索标题、提问和回复，`user` 和 `assistant` 只查对应一方。每条命中的消息在首次命中处摘录，默认最多 160 个字符。用 `--context-chars 0` 保留命中信息，摘录留空。标题命中在 JSON 中用 `role=title` 和 `turn=null` 表示。
+- `--source` 可重复或用逗号分隔，至少要给出一个非空来源，任一来源匹配即可。`cursor` 包括 `cursor-cli` 和 `cursor-app`，`grok` 包括 `grok-bot`，`codex` 包括 `codex-thread`。指定完整子来源名只匹配该来源。重复的 `--cwd` 只要有一个是工作目录的子串即可，忽略大小写。
+- 日期和 ISO 时间戳都包含端点，支持最多 9 位小数秒，结束日期包含当天 UTC 的最后一纳秒。带时区的时间换算到 UTC，无时区的按 UTC 处理。给出任一时间条件时，跳过缺失或无法解析时间的会话。
+- 按时间从新到旧列出，未知时间排最后。同一时间优先显示命中次数多的会话，再按会话 ID 和路径排序。默认最多 20 个会话，`--limit 0` 不限。`--stats` 只显示筛选后的统计，不受条数限制。总轮次含超长跳过的轮次，同一轮的提问和回复都命中时只计一轮。
+- 解析时忽略围栏代码块内的轮次和角色标记。遇到缺少角色标记或轮数不符的文件时，保留完整轮次并在 `incomplete_sessions` 中计数。没有完整轮次的文件会被跳过，明确声明 `turns: 0` 且无轮次标题的会话除外。
+- `--json` 等同于 `--format json`，不能与 `--format` 同用。没有匹配时返回空结果，退出码为 0。参数、正则、日期或归档目录无效时退出码为 2。摘录、标题和路径可能包含隐私，分享前请逐项检查。
 
 ## 支持的来源
 
@@ -76,3 +107,11 @@ python3 labs/chat-export/tests/run.py
 ## English summary
 
 Exports local Claude Code, Codex, Cursor and Grok Bot (macOS app) chat history to one Markdown file per conversation under `~/.local/share/chat-export/`, so any agent can search past conversations with `rg` or a full-text index. Stdlib-only, read-only, incremental, with best-effort credential redaction. Run `python3 scripts/export_all.py --dry-run` first. This skips Markdown and watermark writes, though SQLite reads may create sidecar files. Chat logs are retrieval hints, not the source of truth.
+
+From `labs/chat-export`, use `python3 scripts/search.py` (Python 3.9+) to read exported Markdown without writing files. Use `--root` or `--dest` for a custom archive. Terms are ANDed across each session, including its title unless a specific role is selected. Inclusive UTC bounds support nanoseconds. Unzoned times use UTC. Use `--context-chars 0` for empty snippets. Choose either `--json` or `--format`. Stats cover all filtered sessions before the limit. Review excerpts and paths before sharing. These examples use synthetic terms, dates and projects.
+
+```bash
+python3 scripts/search.py --stats
+python3 scripts/search.py deploy rollback --format markdown
+python3 scripts/search.py --regex 'rollback|revert' --source cursor --since 2026-10-01 --cwd demo --role assistant --json
+```
