@@ -62,6 +62,9 @@ for name, code, message in [
 
 for args, command in [(["verify", "--json"], "verify"),
                       (["status", company, "--unknown", "--json"], "status"),
+                      (["brief", "--json"], "brief"),
+                      (["brief", "--json", company, "--unknown"], "brief"),
+                      (["brief", company, "--format", "html", "--json"], "brief"),
                       (["--json"], None)]:
     result = subprocess.run([sys.executable, OPC, *args], capture_output=True)
     assert result.returncode == 2 and not result.stderr and len(result.stdout.splitlines()) == 1, result
@@ -314,4 +317,170 @@ with tempfile.TemporaryDirectory(prefix="opc-proof-test-") as tmp:
     (d/"receipt.json").write_text(json.dumps(receipt),encoding="utf-8")
     assert "strict_identity_missing" in run(strict[:-2],1)
 print("OPC_STRICT_PROOF_TEST_OK")
+# All standup tasks and reference times below are synthetic.
+now = "2026-01-02T09:00:00Z"
+
+
+def check_brief(directory, *flags, code=0, timestamp=now):
+    args = ["brief", directory, "--now", timestamp, *flags]
+    plain = subprocess.run([sys.executable, OPC, *args], text=True, capture_output=True)
+    assert plain.returncode == code and not plain.stderr, plain
+    result = subprocess.run([sys.executable, OPC, *args, "--json"], text=True, capture_output=True)
+    assert result.returncode == code and not result.stderr and len(result.stdout.splitlines()) == 1, result
+    obj = json.loads(result.stdout)
+    brief = obj.pop("brief")
+    assert obj == dict(command="brief", ok=code == 0, exit_code=code, messages=plain.stdout.splitlines())
+    return brief, plain.stdout
+
+
+brief, markdown = check_brief(company)
+assert markdown.startswith("# OPC Brief: synthetic-opc\nAs of " + now)
+assert brief["as_of"] == now and brief["stale_hours"] == 24.0 and brief["work_continuing"]
+assert brief["company_work_continuing"] and "Work continuing: yes | Tasks: 2 |" in markdown
+assert brief["filters"] == dict(status=None, owner=None, include_archived=False)
+assert brief["task_count"] == brief["total_task_count"] == 2
+assert brief["pending_ack_count"] == brief["attention_count"] == 1 and brief["stale_count"] == 0
+assert brief["attention"][0]["reasons"] == ["pending_ack"]
+assert brief["owners"][0] == dict(owner="product", role_name="Product Owner", total=1, active=1,
+    waiting=0, monitoring=0, parked=0, archived=0, attention=0, active_task_ids=["product-release"])
+assert brief["workers"] == [dict(worker="worker-a", total=2, active=2, waiting=0,
+                                task_ids=["product-release", "research-to-content"])]
+assert "Product Owner" in markdown and "pending_ack" in markdown and "Age: 24.0h" in markdown
+assert check_brief(company, "--fail-on-attention", code=1) == (brief, markdown)
+same, text = check_brief(company, "--format", "text", timestamp="2026-01-02T17:00:00+08:00")
+assert same == brief and "#" not in text and "\n- " not in text
+for section in ("Summary", "Needs Attention", "Owner Workload", "Worker Workload", "Tasks"):
+    assert "\n## " + section + "\n" in markdown and "\n" + section + "\n" in text
+clean, output = check_brief(company, "--status", "active,waiting", "--owner", "product",
+                            "--fail-on-attention", timestamp=now[:-1])
+assert "Work continuing (filtered): yes | Tasks: 1/2 (filtered)" in output
+excluded, output_text = check_brief(company, "--format", "text", "--owner", "other")
+assert excluded["company_work_continuing"] and not excluded["work_continuing"]
+assert "Work continuing (filtered): no | Tasks: 0/2 (filtered)" in output_text
+assert clean["filters"] == dict(status=["active", "waiting"], owner="product", include_archived=False)
+assert clean["task_count"] == 1 and clean["total_task_count"] == 2 and clean["as_of"] == now
+assert "## Needs Attention\nNone." in output and "research" not in output
+assert check_brief(company, "--stale-hours", "23.9")[0]["stale_count"] == 2
+fractional, _ = check_brief(company, timestamp="2026-01-02T09:00:00.1Z")
+assert fractional["as_of"] == "2026-01-02T09:00:00.100000Z" and fractional["stale_count"] == 2
+for flag, value, reason in [
+    ("--status", "active,other", "invalid_status"), ("--status", "waiting,", "invalid_status"),
+    ("--now", "2026-01-01T09.5Z", "invalid_now"),
+    ("--now", "2026-01-01T09:30.5Z", "invalid_now"),
+    ("--now", "bad", "invalid_now"), ("--now", "2026-02-30T09:00:00Z", "invalid_now"),
+    ("--stale-hours", "-1", "invalid_stale_hours"), ("--stale-hours", "NaN", "invalid_stale_hours"),
+    ("--stale-hours", "inf", "invalid_stale_hours"),
+]:
+    check(["brief", company, flag, value], 1, "OPC_BRIEF_ERROR " + reason)
+
+with tempfile.TemporaryDirectory(prefix="opc-synthetic-brief-") as tmp:
+    d = Path(tmp) / "synthetic"
+    check(["brief", d], 1, f"OPC_BRIEF_ERROR {d}:company_not_found")
+    d.mkdir()
+    check(["brief", d], 1, f"OPC_BRIEF_ERROR {d}:tasks_dir_not_found")
+    tasks = d / "tasks"
+    tasks.mkdir()
+    empty, output = check_brief(d, "--fail-on-attention")
+    assert empty["organization_id"] == d.name and empty["task_count"] == 0
+    assert not empty["company_work_continuing"]
+    assert not empty["work_continuing"] and output.count("None.") == 4
+    for name, body, reason in [
+        ("organization", "[]", "not_an_object"), ("roles", "{}", "not_a_list"),
+        ("roles", "[null]", "invalid_role"), ("organization", "{", "unreadable_json:JSONDecodeError"),
+        ("roles", "[", "unreadable_json:JSONDecodeError"),
+    ]:
+        path = d / (name + ".json")
+        path.write_text(body)
+        check(["brief", d], 1, f"OPC_BRIEF_ERROR {path}:{reason}")
+        path.unlink()
+    organization = "  Synthetic\r\n##  Extra\tHeading "
+    (d / "organization.json").write_text(json.dumps(dict(organization_id=organization)))
+    for fmt, prefix in [("markdown", "# "), ("text", "")]:
+        report, output = check_brief(d, "--format", fmt)
+        assert report["organization_id"] == organization
+        assert output.startswith(prefix + "OPC Brief: Synthetic ## Extra Heading\nAs of ")
+
+    path = tasks / "first.json"
+    path.mkdir()
+    check(["brief", d], 1, f"OPC_BRIEF_ERROR {path}:not_a_file")
+    path.rmdir()
+    path.symlink_to("missing")
+    check(["brief", d], 1, f"OPC_BRIEF_ERROR {path}:not_found")
+    path.unlink()
+    for body, reason in [("{", "unreadable_json:JSONDecodeError"), ("[]", "not_an_object")]:
+        path.write_text(body)
+        check(["brief", d], 1, f"OPC_BRIEF_ERROR {path}:{reason}")
+    base = dict(id="a", status="active", owner="ops")
+    for key, value, reason in [
+        ("id", " ", "missing_id"), ("id", 1, "missing_id"), ("status", [], "invalid_status"),
+        ("status", "other", "invalid_status"), ("owner", None, "invalid_owner"),
+    ]:
+        path.write_text(json.dumps({**base, key: value}))
+        check(["brief", d, "--owner", "other"], 1, f"OPC_BRIEF_ERROR {path}:{reason}")
+
+    invalid_fields = {
+        "hard_gates_pending": ['"review"', '[""]', '["  "]', '[null]', '[1e999]',
+                               '[true]', '[1]', '[1.5]', '["review", NaN]', 'false'],
+        "decision_gate": ['true', '[]', '"review"', '0'],
+        "downstream_requires_ack": ['"false"', '0', '1'],
+        "primary_worker": ['false'], "claimed_by": ['[]'],
+        "title": ['{}'], "next_action": ['1e999'],
+    }
+    def write_raw_field(key, raw):
+        # Preserve numeric overflow literals through the CLI's JSON parser.
+        path.write_text(json.dumps({**base, key: "placeholder"}).replace('"placeholder"', raw))
+
+    for key, values in invalid_fields.items():
+        for raw in values:
+            write_raw_field(key, raw)
+            check(["brief", d, "--owner", "other"], 1, f"OPC_BRIEF_ERROR {path}:invalid_{key}")
+
+    path.write_text(json.dumps(dict(base, primary_worker=None, claimed_by=None, title=None,
+                                    next_action=None, decision_gate=None, hard_gates_pending=None,
+                                    downstream_requires_ack=None, updated_at=float("inf"))))
+    nullable, _ = check_brief(d)
+    assert nullable["tasks"][0]["updated_at"] is None
+    assert nullable["attention"][0]["reasons"] == ["unclaimed_active", "invalid_updated_at"]
+    duplicate = tasks / "second.json"
+    duplicate.write_text(json.dumps(dict(base, owner="other", status="archived")))
+    for flags in ([], ["--owner", "ops"], ["--status", "archived"]):
+        check(["brief", d, *flags], 1, f"OPC_BRIEF_ERROR {duplicate}:duplicate_id")
+    duplicate.unlink()
+
+    samples = [
+        dict(id="old", status="archived", decision_gate={"kind": "review"}, downstream_requires_ack=True),
+        dict(id="p", status="parked", primary_worker="", decision_gate={}),
+        dict(id="m", status="monitoring", hard_gates_pending=["review"], primary_worker="agent"),
+        dict(id="w", status="waiting", updated_at="2026-01-01T09.5Z"),
+        dict(id="b", status="active", claimed_by="agent"),
+        dict(id="a", status="active", claimed_by="agent", updated_at="2026-01-01T08:59:59z"),
+        dict(id="z", status="active", claimed_by=" ", decision_gate={"kind": "review"},
+             hard_gates_pending=["review"], downstream_requires_ack=True, next_action="Check draft"),
+    ]
+    path.unlink()
+    for index, sample in enumerate(samples):
+        (tasks / f"{index}.json").write_text(json.dumps(dict(sample, owner="ops")))
+    brief, output = check_brief(d, "--fail-on-attention", code=1)
+    assert brief["status_counts"] == dict(active=3, waiting=1, monitoring=1, parked=1, archived=1)
+    assert brief["task_count"] == 7 and brief["attention_count"] == 5 and brief["gated_count"] == 2
+    assert brief["unclaimed_active_count"] == brief["pending_ack_count"] == brief["stale_count"] == 1
+    assert [t["id"] for t in brief["attention"]] == ["z", "a", "b", "w", "m"]
+    assert brief["attention"][0]["reasons"] == [
+        "decision_gate", "hard_gates_pending", "pending_ack", "unclaimed_active", "invalid_updated_at"]
+    assert brief["attention"][3]["reasons"] == ["invalid_updated_at"]
+    assert [t["id"] for t in brief["tasks"]] == ["a", "b", "z", "w", "m", "p"]
+    assert brief["tasks"][0]["age_hours"] == 24.0 and brief["tasks"][0]["attention_reasons"] == ["stale"]
+    assert brief["tasks"][1]["age_hours"] is None and "Check draft" in output
+    assert brief["owners"][0]["role_name"] is None and brief["owners"][0]["attention"] == 5
+    assert [w["worker"] for w in brief["workers"]] == ["agent", "unassigned"]
+    assert brief["workers"][1]["task_ids"] == ["a", "b", "z", "w", "p", "old"]
+    full, _ = check_brief(d, "--include-archived")
+    assert full["tasks"][-1]["id"] == "old" and full["tasks"][-1]["attention_reasons"] == []
+    assert full["attention"] == brief["attention"] and full["filters"]["include_archived"]
+    assert not brief["tasks"][-1]["has_decision_gate"]
+    archived, output = check_brief(d, "--status", "archived", "--fail-on-attention")
+    assert archived["company_work_continuing"]
+    assert "Work continuing (filtered): no | Tasks: 1/7 (filtered)" in output
+    assert archived["tasks"] == full["tasks"][-1:] and not archived["work_continuing"]
+
 print("OPC_TEST_OK")

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 import argparse, hashlib, json, math, os, re, stat, sys
+from datetime import datetime, timezone
 from pathlib import Path
 
-VALID_STATUSES = {"active","waiting","monitoring","parked","archived"}
+STATUS_ORDER = ("active", "waiting", "monitoring", "parked", "archived")
+VALID_STATUSES = set(STATUS_ORDER)
 
 class InputError(Exception):
     """A user-facing input label and reason."""
@@ -44,7 +46,7 @@ def emit(args, code, messages, **details):
 
 
 def reject(args, errors):
-    suffix = "ERROR" if args.cmd in ("lint", "status") else "REJECT"
+    suffix = "ERROR" if args.cmd in ("lint", "status", "brief") else "REJECT"
     prefix = f"OPC_{args.cmd.upper()}_{suffix}"
     return emit(args, 1, [f"{prefix} {error}" for error in errors])
 
@@ -94,18 +96,23 @@ def cmd_lint(args):
     return emit(args, 0, [f"OPC_LINT_OK files={len(files)}"])
 
 
-def cmd_status(args):
-    company = Path(args.company)
+def company_tasks(raw):
+    company = Path(raw)
     directory = company / "tasks"
-    tasks = []
     try:
         if not company.is_dir():
-            raise InputError(f"{args.company}:company_not_found")
+            raise InputError(f"{raw}:company_not_found")
         if not directory.is_dir():
-            raise InputError(f"{args.company}:tasks_dir_not_found")
+            raise InputError(f"{raw}:tasks_dir_not_found")
         paths = sorted(p for p in directory.iterdir() if p.name.endswith(".json"))
     except OSError as exc:
         raise InputError(f"{directory}:unreadable_json:{type(exc).__name__}") from None
+    return company, paths
+
+
+def cmd_status(args):
+    company, paths = company_tasks(args.company)
+    tasks = []
     owners = set()
     owner_type = None
     for path in paths:
@@ -136,6 +143,249 @@ def cmd_status(args):
     except ValueError:
         raise InputError(f"{company}:invalid_status_value") from None
     return emit(args, 0, lines, status=out)
+
+
+def utc_timestamp(value):
+    if not isinstance(value, str):
+        return None
+    # Python 3.9 requires three or six fractional digits and a numeric UTC offset.
+    if value.endswith(("Z", "z")):
+        value = value[:-1] + "+00:00"
+    match = re.fullmatch(r"(\d{4}-\d\d-\d\d[Tt ]\d\d(?::\d\d(?::\d\d)?)?)"
+                         r"(?:[.,](\d+))?(?:([+-]\d\d)(?::?([0-5]\d))?)?", value)
+    if not match:
+        return None
+    value, fraction, hours, minutes = match.groups()
+    if fraction:
+        if value.count(":") != 2:
+            return None
+        value += "." + fraction[:6].ljust(6, "0")
+    if hours:
+        value += hours + ":" + (minutes or "00")
+    try:
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def brief_metadata(company):
+    organization_id = Path(os.path.abspath(company)).name
+    roles = {}
+    try:
+        path = company / "organization.json"
+        if path.exists():
+            value = read_json(path, f"{path}:").get("organization_id")
+            if isinstance(value, str):
+                organization_id = value
+        path = company / "roles.json"
+        if path.exists():
+            entries = read_json(path, f"{path}:", require_object=False)
+            if not isinstance(entries, list):
+                raise InputError(f"{path}:not_a_list")
+            for role in entries:
+                if not isinstance(role, dict) or not isinstance(role.get("role_id"), str):
+                    raise InputError(f"{path}:invalid_role")
+                roles[role["role_id"]] = role
+    except OSError as exc:
+        raise InputError(f"{path}:unreadable_json:{type(exc).__name__}") from None
+    return organization_id, roles
+
+
+def validate_brief_task(task, path):
+    if not isinstance(task.get("id"), str) or not task["id"].strip():
+        raise InputError(f"{path}:missing_id")
+    if not isinstance(task.get("status"), str) or task["status"] not in VALID_STATUSES:
+        raise InputError(f"{path}:invalid_status")
+    if not isinstance(task.get("owner"), str):
+        raise InputError(f"{path}:invalid_owner")
+    for key, expected in (("decision_gate", dict), ("downstream_requires_ack", bool),
+                          ("primary_worker", str), ("claimed_by", str),
+                          ("title", str), ("next_action", str)):
+        if task.get(key) is not None and not isinstance(task[key], expected):
+            raise InputError(f"{path}:invalid_{key}")
+    gates = task.get("hard_gates_pending")
+    if gates is not None and (not isinstance(gates, list) or any(
+            not isinstance(gate, str) or not gate.strip() for gate in gates)):
+        raise InputError(f"{path}:invalid_hard_gates_pending")
+
+
+def brief_task(task, now, stale_hours):
+    status = task["status"]
+    updated_at = task.get("updated_at")
+    updated = utc_timestamp(updated_at)
+    age = (now - updated).total_seconds() / 3600 if updated else None
+    decision = bool(task.get("decision_gate"))
+    gates = task.get("hard_gates_pending") or []
+    ack = bool(task.get("downstream_requires_ack"))
+    claimant = task.get("claimed_by")
+    reasons = []
+    if status != "archived":
+        if decision:
+            reasons.append("decision_gate")
+        if gates:
+            reasons.append("hard_gates_pending")
+        if ack:
+            reasons.append("pending_ack")
+        if status == "active" and not (claimant and claimant.strip()):
+            reasons.append("unclaimed_active")
+        if status in ("active", "waiting"):
+            if age is None:
+                reasons.append("invalid_updated_at")
+            elif age > stale_hours:
+                reasons.append("stale")
+    worker = task.get("primary_worker")
+    return dict(id=task["id"], title=task.get("title"), status=status, owner=task["owner"],
+                primary_worker=worker if worker and worker.strip() else None, claimed_by=claimant,
+                next_action=task.get("next_action"), updated_at=updated_at if isinstance(updated_at, str) else None,
+                age_hours=round(age, 1) if age is not None else None, attention_reasons=reasons,
+                hard_gates_pending=gates, downstream_requires_ack=ack, has_decision_gate=decision)
+
+
+def build_brief(args):
+    if not math.isfinite(args.stale_hours) or args.stale_hours < 0:
+        raise InputError("invalid_stale_hours")
+    now = datetime.now(timezone.utc) if args.now is None else utc_timestamp(args.now)
+    if now is None:
+        raise InputError("invalid_now")
+    statuses = None
+    if args.status is not None:
+        statuses = [s.strip() for s in args.status.split(",")]
+        if any(s not in VALID_STATUSES for s in statuses):
+            raise InputError("invalid_status")
+
+    company, paths = company_tasks(args.company)
+    organization_id, roles = brief_metadata(company)
+    tasks = []
+    seen_ids = set()
+    company_work_continuing = False
+    for path in paths:
+        task = read_json(path, f"{path}:")
+        validate_brief_task(task, path)
+        if task["id"] in seen_ids:
+            raise InputError(f"{path}:duplicate_id")
+        seen_ids.add(task["id"])
+        if task["status"] == "active":
+            company_work_continuing = True
+        if statuses and task["status"] not in statuses:
+            continue
+        if args.owner is not None and task["owner"] != args.owner:
+            continue
+        tasks.append(brief_task(task, now, args.stale_hours))
+
+    tasks.sort(key=lambda t: (STATUS_ORDER.index(t["status"]), t["id"]))
+    counts = dict.fromkeys(STATUS_ORDER, 0)
+    owners, workers, attention = {}, {}, []
+    for task in tasks:
+        status, owner = task["status"], task["owner"]
+        counts[status] += 1
+        if owner not in owners:
+            name = roles.get(owner, {}).get("name")
+            owners[owner] = dict(owner=owner, role_name=name if isinstance(name, str) else None,
+                                 total=0, attention=0, active_task_ids=[], **dict.fromkeys(STATUS_ORDER, 0))
+        workload = owners[owner]
+        workload["total"] += 1
+        workload[status] += 1
+        if status == "active":
+            workload["active_task_ids"].append(task["id"])
+        worker = task["primary_worker"] or "unassigned"
+        if worker not in workers:
+            workers[worker] = dict(worker=worker, total=0, active=0, waiting=0, task_ids=[])
+        workers[worker]["total"] += 1
+        workers[worker]["task_ids"].append(task["id"])
+        if status in ("active", "waiting"):
+            workers[worker][status] += 1
+        reasons = task["attention_reasons"]
+        if reasons:
+            workload["attention"] += 1
+            attention.append(dict(id=task["id"], status=status, owner=owner, reasons=reasons,
+                                  next_action=task["next_action"]))
+
+    # Stable sort preserves status priority and ID order for equal reason counts.
+    attention.sort(key=lambda item: -len(item["reasons"]))
+    def count_reason(reason):
+        return sum(reason in item["reasons"] for item in attention)
+
+    show_archived = args.include_archived or "archived" in (statuses or [])
+    return dict(organization_id=organization_id, as_of=now.isoformat().replace("+00:00", "Z"),
+                stale_hours=args.stale_hours, filters=dict(status=statuses, owner=args.owner,
+                                                          include_archived=args.include_archived),
+                total_task_count=len(paths), task_count=len(tasks), status_counts=counts,
+                company_work_continuing=company_work_continuing,
+                work_continuing=counts["active"] > 0, attention_count=len(attention),
+                pending_ack_count=count_reason("pending_ack"),
+                gated_count=sum(bool({"decision_gate", "hard_gates_pending"}.intersection(item["reasons"]))
+                                for item in attention),
+                unclaimed_active_count=count_reason("unclaimed_active"), stale_count=count_reason("stale"),
+                attention=attention, owners=[owners[k] for k in sorted(owners)],
+                workers=[workers[k] for k in sorted(workers)],
+                tasks=[t for t in tasks if show_archived or t["status"] != "archived"])
+
+
+def render_brief(brief, markdown):
+    def single_line(value):
+        return " ".join(value.split())
+
+    title = "# " if markdown else ""
+    heading = "## " if markdown else ""
+    bullet = "- " if markdown else "  "
+    continuing = "yes" if brief["work_continuing"] else "no"
+    filters = brief["filters"]
+    filtered = filters["status"] is not None or filters["owner"] is not None
+    scope = " (filtered)" if filtered else ""
+    count = str(brief["task_count"])
+    if filtered:
+        count += f"/{brief['total_task_count']} (filtered)"
+    lines = [
+        f"{title}OPC Brief: {single_line(brief['organization_id'])}",
+        f"As of {brief['as_of']} | Work continuing{scope}: {continuing} | Tasks: {count} "
+        f"| Attention: {brief['attention_count']}",
+        "", heading + "Summary",
+        ", ".join(f"{key}: {value}" for key, value in brief["status_counts"].items()),
+        f"Pending ACKs: {brief['pending_ack_count']}, gated: {brief['gated_count']}, "
+        f"unclaimed active: {brief['unclaimed_active_count']}, stale: {brief['stale_count']}",
+    ]
+
+    def section(name, rows):
+        lines.extend(["", heading + name])
+        if not rows:
+            lines.append("None.")
+        for row in rows:
+            lines.append(bullet + single_line(row))
+
+    rows = []
+    for item in brief["attention"]:
+        reasons = ", ".join(item["reasons"])
+        rows.append(f"{item['id']} ({item['status']}, {item['owner']}) | {reasons} "
+                    f"| Next: {item['next_action'] or 'unspecified'}")
+    section("Needs Attention", rows)
+    rows = []
+    for owner in brief["owners"]:
+        role = f" ({owner['role_name']})" if owner["role_name"] else ""
+        rows.append(f"{owner['owner']}{role} | {owner['total']} total, {owner['active']} active, "
+                    f"{owner['waiting']} waiting | Attention: {owner['attention']}")
+    section("Owner Workload", rows)
+    section("Worker Workload", [
+        f"{w['worker']} | {w['total']} total, {w['active']} active, {w['waiting']} waiting"
+        for w in brief["workers"]])
+    rows = []
+    for task in brief["tasks"]:
+        age = f"{task['age_hours']}h" if task["age_hours"] is not None else "unknown"
+        label = f" — {task['title']}" if task["title"] else ""
+        rows.append(f"{task['status']} | {task['id']}{label} | Owner: {task['owner']} "
+                    f"| Worker: {task['primary_worker'] or 'unassigned'} | Age: {age} "
+                    f"| Next: {task['next_action'] or 'unspecified'}")
+    section("Tasks", rows)
+    return lines
+
+
+def cmd_brief(args):
+    brief = build_brief(args)
+    messages = render_brief(brief, args.format == "markdown")
+    code = 1 if args.fail_on_attention and brief["attention_count"] else 0
+    return emit(args, code, messages, brief=brief)
 
 
 def requires_handoff(args, task, receipt):
@@ -316,6 +566,16 @@ def parse_args():
     p.add_argument("--strict-proof",action="store_true"); p.add_argument("--artifact-root"); p.add_argument("--manifest"); p.add_argument("--handoff"); p.set_defaults(fn=cmd_verify)
     p=sp.add_parser("failover"); p.add_argument("--before",required=True); p.add_argument("--after",required=True); p.set_defaults(fn=cmd_failover)
     p=sp.add_parser("continuation"); p.add_argument("--before",required=True); p.add_argument("--after",required=True); p.set_defaults(fn=cmd_continuation)
+    p = sp.add_parser("brief", description="Generate a daily company standup.")
+    p.add_argument("company")
+    p.add_argument("--format", choices=("markdown", "text"), default="markdown")
+    p.add_argument("--stale-hours", type=float, default=24.0, help="age threshold in hours (default 24)")
+    p.add_argument("--now", help="ISO-8601 reference time (default current UTC)")
+    p.add_argument("--status", help="comma-separated statuses")
+    p.add_argument("--owner", help="owner role ID")
+    p.add_argument("--include-archived", action="store_true", help="show archived tasks in the digest")
+    p.add_argument("--fail-on-attention", action="store_true", help="exit 1 if any tasks need attention")
+    p.set_defaults(fn=cmd_brief)
     for parser in sp.choices.values():
         parser.add_argument("--json", action="store_true", help="print one JSON result on stdout")
     return ap.parse_args()
