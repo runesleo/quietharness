@@ -265,6 +265,232 @@ def test_output_failures():
                     expect(proc.returncode == 1 and not proc.stderr, f"full stdout: {proc}")
 
 
+def expect_error(*args, code=1):
+    proc = subprocess.run([sys.executable, SCRIPT, *args], capture_output=True, encoding="utf-8")
+    expect(proc.returncode == code and not proc.stdout and proc.stderr
+           and "Traceback" not in proc.stderr, f"unclean failure: {proc}")
+    if code == 1:
+        expect(len(proc.stderr.splitlines()) == 1, "multi-line adapter error")
+
+
+def test_digest(path, decision, risk):
+    # Synthetic timestamps and tasks, with ties resolved by physical line.
+    rows = []
+    for event in (risk, decision):
+        for severity, day in (("high", "02"), ("critical", "03"), ("high", "01"), ("high", "01")):
+            rows.append(dict(event, severity=severity, occurred_at=f"2030-01-{day}",
+                             dedupe_key=str(len(rows)), source_revision=1.0))
+    rows[4].update(summary="合成\nline\x1b", owner="owner\rname", source="test\tworker",
+                   evidence=[dict(type="diff", ref="change\nfile", label="合成\u2028label")],
+                   decision=dict(decision["decision"], question="Ready\nnow?", allowed_actions=["yes\nplease"]))
+    rows.extend([dict(rows[4], source_revision="1"), load("completion.json"),
+                 load("internal-waiting.json"), dict(decision, severity="low", dedupe_key="low")])
+    path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    raw = cli("digest", path, "--json")
+    expect("合成" in raw and raw == cli("digest", "--format", "json", path)
+           == cli("digest", "--json", path, "--format", "json"), "JSON alias")
+    for fmt in ("text", "markdown"):
+        expect_error("digest", path, "--json", "--format", fmt, code=2)
+    data = json.loads(raw)
+    expect(data["status"] == "ok" and not data["suppressed"] and not data["invalid"], "digest status")
+    expect(data["counts"] == dict(ACTION_REQUIRED=5, RISK_ALERT=4, SUPPRESS=3, invalid=0,
+                                  filtered_out=0), "digest counts")
+    expect(data["suppressed_by_reason"] == dict(duplicate=1, routine_completion=1,
+                                                 no_concrete_user_decision=1), "reasons")
+    expect([x["line"] for x in data["action_required"]] == [6, 7, 8, 5, 12], "action order")
+    expect([x["line"] for x in data["risk_alerts"]] == [2, 3, 4, 1], "risk order")
+    expect(data["action_required"][3]["summary"] == rows[4]["summary"], "JSON content changed")
+    filtered = json.loads(cli("digest", path, "--min-severity", "critical", "--include-suppressed", "--json"))
+    expect(filtered["counts"] == dict(ACTION_REQUIRED=1, RISK_ALERT=1, SUPPRESS=3, invalid=0,
+                                      filtered_out=7), "severity counts")
+    expect([x["line"] for x in filtered["suppressed"]] == [9, 10, 11], "filter before dedupe")
+    for flags in ((), ("--format", "markdown")):
+        text = cli("digest", path, *flags, "--include-suppressed")
+        expect(text.index("ACTION_REQUIRED") < text.index("RISK_ALERT") < text.index("Suppressed"),
+               "digest priority")
+        for value in ("合成 line", "owner=owner name", "source=test worker", "2030-01-02",
+                      "gate=publish_release", "Ready now?", "yes please", "diff change file 合成 label",
+                      "duplicate: 1", "routine_completion task=", risk["task_ref"], "[critical]"):
+            expect(value in text, f"missing {value}")
+        expect("\x1b" not in text and text.startswith("## ") == bool(flags), "digest format")
+
+    path.write_text(json.dumps(rows[-1]), encoding="utf-8")
+    expect("All clear" in cli("digest", path, "--min-severity", "medium"), "filtered quiet")
+    path.write_bytes(b"\n{\n[]\n" + json.dumps(risk).encode() + b"\n\xff")
+    data = json.loads(cli("digest", path, "--json", code=1))
+    expect(data["status"] == "invalid" and data["errors"] == ["utf8"] and data["counts"]["invalid"] == 3
+           and [x["line"] for x in data["invalid"]] == [2, 3] and data["risk_alerts"][0]["line"] == 4,
+           "partial digest")
+    text = cli("digest", path, "--min-severity", "critical", code=1)
+    expect("All clear" not in text and "line=2 json" in text and "utf8" in text, "false all clear")
+    expect(json.loads(cli("digest", path.parent, "--json", code=1))["errors"] == ["read"], "read error")
+
+
+def adapted(*args):
+    raw = cli("adapt", "--from", *args)
+    events = [json.loads(line) for line in raw.splitlines()]
+    for event in events:
+        expect(mod.validate_event(event) == [], "invalid adapter output")
+        expect(type(event["source_revision"]) is int and event["source_revision"] >= 1, "bad revision")
+    return events
+
+
+def test_checklist_digest(path):
+    long_question = "Synthetic " + "a" * 510 + "?"
+    path.write_text("- [ ] Source: change attribution?\n"
+                    "- [ ] Review Source: A? Source: editor\n"
+                    "- [ ] Review Source: B? Source: editor\n"
+                    "- [ ] 合成问题 来源：示例\n"
+                    "- [ ] " + long_question, encoding="utf-8")
+    items = adapted("needs-me", path)
+    expect([(e["decision"]["question"], e["source"]) for e in items] == [
+        ("Source: change attribution?", "needs-me"), ("Review Source: A?", "editor"),
+        ("Review Source: B?", "editor"), ("合成问题", "示例"), (long_question, "needs-me"),
+    ], "only the final attribution suffix should be removed")
+    expect(len({e["dedupe_key"] for e in items}) == 5, "distinct checklist decisions merged")
+    path.write_text("\n".join(map(json.dumps, items)), encoding="utf-8")
+    for fmt in ("text", "markdown"):
+        text = cli("digest", path, "--format", fmt)
+        expect("Question: " + long_question in text and text.count(long_question[:500]) == 1
+               and text.count("Review Source: A?") == 1, "duplicate question summary")
+
+
+def test_markdown(path, decision):
+    fence = "\x1b[31m```synthetic\x1b[0m"
+    event = dict(decision, summary=fence, owner=fence, evidence=[dict(type="log", ref=fence, label=fence)],
+                 decision=dict(decision["decision"], question="Check " + fence))
+    path.write_text(json.dumps(event), encoding="utf-8")
+    text = cli("digest", path, "--format", "markdown")
+    expect("```" not in text and "[31m" not in text and "[0m" not in text
+           and text.count(r"\`\`\`synthetic") == 5, "unsafe Markdown fence or ANSI")
+    expect(json.loads(cli("digest", path, "--json"))["action_required"][0]["summary"] == fence,
+           "Markdown escaping changed JSON")
+
+
+def test_opc_gates(path):
+    task = dict(id="synthetic", status="active",
+                decision_gate=dict(gate_id="review", question="Ready?", allowed_actions=["yes", "no"]),
+                hard_gates_pending=["first", " review ", "first", "second"])
+    path.write_text(json.dumps(task), encoding="utf-8")
+    events = adapted("opc", path)
+    expect(events == adapted("opc", path), "unstable gate events")
+    expect([e["decision"]["gate_id"] for e in events] == ["review", "first", "second"]
+           and all(e["kind"] == "decision_required" for e in events), "lost or repeated gates")
+    expect(events[0]["decision"]["allowed_actions"] == ["yes", "no"]
+           and [e["decision"]["question"] for e in events] ==
+           ["Ready?", "Approve first for synthetic?", "Approve second for synthetic?"], "gate details")
+    for field in ("dedupe_key", "event_id"):
+        expect(len({e[field] for e in events}) == 3, "shared gate " + field)
+    path.write_text("\n".join(map(json.dumps, events * 2)), encoding="utf-8")
+    counts = json.loads(cli("batch", path, "--json"))["counts"]
+    expect(counts["ACTION_REQUIRED"] == counts["SUPPRESS"] == 3, "gate deduplication")
+
+    for field, values in (
+        ("decision_gate", [False, 1, [], "", " ", {"gate_id": ""}, {"gate_id": False},
+                           {"question": 0}, {"question": None}, {"allowed_actions": "yes"},
+                           {"allowed_actions": [True]}, {"unexpected": "gate"}]),
+        ("hard_gates_pending", [None, False, 1, "review", ["ok", ""], [True], ["\x1b[0m"]]),
+    ):
+        for value in values:
+            path.write_text(json.dumps({**task, field: value}), encoding="utf-8")
+            expect_error("adapt", "--from", "opc", path)
+
+
+def test_opc_sanitizing(path):
+    # All paths, task fields and timestamps here are synthetic.
+    for prefix in ("/synthetic/folder/", "Z:\\synthetic\\folder\\"):
+        task = dict(id=" " + prefix + "\x1b[32mtest\nitem\x1b[0m ", status="active",
+                    owner="own\rer", primary_worker="\x9b31mworker", updated_at="synthetic\tstamp",
+                    artifacts=[prefix + "proof\nfile\x1b[0m"], decision_gate="gate\nname")
+        path.write_text(json.dumps(task), encoding="utf-8")
+        item, = adapted("opc", path)
+        expect(item["task_ref"] == item["summary"] == "test item" and "folder" not in json.dumps(item)
+               and item["owner"] == "own er" and item["source"] == "worker"
+               and item["occurred_at"] == "synthetic stamp" and item["evidence"][0]["ref"] == "proof file",
+               "unsafe OPC fields")
+        path.write_text(json.dumps(item), encoding="utf-8")
+        expect(cli("batch", path) == "ACTION_REQUIRED task=test item gate=gate name\n", "unsafe batch")
+    task.update(title="Synthetic\nsummary", decision_gate=dict(question="Ready\nnow?\x1b[0m"))
+    path.write_text(json.dumps(task), encoding="utf-8")
+    item, = adapted("opc", path, "--owner", "a\nb", "--source", "\x1b[31mtest")
+    expect(item["owner"] == "a b" and item["source"] == "test" and item["summary"] == "Synthetic summary"
+           and item["decision"]["question"] == "Ready now?", "unsafe override or question")
+
+
+def test_adapters(path):
+    checklist = ROOT.parent / "session-hooks/examples/needs-me.example.md"
+    company = ROOT.parent / "opc-company/examples/synthetic-company"
+    items = adapted("needs-me", checklist)
+    expect(len(items) == 3 and items[0]["source"] == "weekly-cost-report"
+           and items[0]["owner"] == "human" and items[0]["severity"] == "medium"
+           and "Source:" not in items[0]["summary"] and items[0]["decision"]["allowed_actions"]
+           == ["approve", "reject", "defer"] and all(map(mod.concrete_decision, items)), "checklist")
+    expect(adapted("needs-me", checklist) == items, "unstable checklist")
+    path.write_text("# Synthetic\n<!--\n- [ ] hidden\n-->\nnotes\n- [ ] " + "字" * 510
+                    + "\n- [X] closed\n- [x] done\n", encoding="utf-8-sig")
+    item, = adapted("needs-me", path)
+    expect(len(item["summary"]) == 500 and item["source"] == "needs-me"
+           and item["evidence"][0]["ref"] == path.name + ":6", "BOM/comments/line")
+    full = adapted("needs-me", path, "--include-completed", "--source", "test", "--owner", "review",
+                   "--severity", "critical")
+    expect(len(full) == 3 and all(e["source"] == "test" and e["owner"] == "review"
+                                  and e["severity"] == "critical" for e in full), "overrides")
+    expect(all(e["kind"] == "completion" and e["decision"] == {"required": False}
+               for e in full[1:]), "checked items")
+    tasks = adapted("opc", company)
+    expect([e["task_ref"] for e in tasks] == ["product-release", "research-to-content"]
+           and tasks[0]["owner"] == "product" and tasks[0]["source"] == "worker-a", "OPC example")
+    expect(adapted("opc", company / "tasks/product-release.json") == tasks[:1], "single task")
+
+    folder = path.parent / "tasks"
+    folder.mkdir()
+    cases = [
+        ("failed ", {}, "failure", "high"), (" Blocked ", {}, "blocked", "medium"),
+        ("DONE", {}, "completion", "low"), (" Completed ", {}, "completion", "low"),
+        ("active", {}, "info", "low"),
+        ("blocked", dict(hard_gates_pending=["review"]), "decision_required", "medium"),
+        ("active", dict(decision_gate=dict(gate_id="publish", question="Ready?"),
+                        claimed_by="worker"), "decision_required", "medium"),
+    ]
+    for i, (status, fields, _, _) in reversed(list(enumerate(cases))):
+        task = dict(id=f"synthetic-{i}", status=status, artifacts=[str(path), "docs/proof.txt"], **fields)
+        (folder / f"{i}.json").write_text(json.dumps(task), encoding="utf-8")
+    events = adapted("opc", path.parent)
+    expect([(e["kind"], e["severity"]) for e in events] == [case[2:] for case in cases], "OPC mapping")
+    expect(events[0]["owner"] == "opc" and events[0]["source"] == "opc-company"
+           and events[-1]["source"] == "worker", "OPC fallback")
+    expect(events[0]["evidence"] == [dict(type="artifact", ref=ref)
+                                     for ref in (path.name, "docs/proof.txt")], "artifact privacy")
+    expect(events[-2]["decision"]["gate_id"] == "review" and events[-1]["decision"] == dict(
+        required=True, gate_id="publish", question="Ready?", allowed_actions=["approve", "hold", "request_changes"]),
+        "OPC decisions")
+    expect(all(e["decision"] == {"required": False} for e in events[:-2]), "false decision")
+
+    if Path("/dev/stdin").exists():
+        for source, target, command, stream, counts in (
+            ("needs-me", checklist, "batch", "/dev/stdin", (3, 0, 1)),
+            ("opc", path.parent, "digest", "/dev/stdin", (2, 1, 4)),
+            ("needs-me", checklist, "digest", "-", (3, 0, 1)),
+        ):
+            with subprocess.Popen([sys.executable, SCRIPT, "adapt", "--from", source, target,
+                                   "--include-completed"], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                result = subprocess.run([sys.executable, SCRIPT, command, stream, "--json"],
+                                        stdin=proc.stdout, capture_output=True, timeout=10)
+                expect(proc.wait(timeout=5) == result.returncode == 0 and not proc.stderr.read()
+                       and not result.stderr, "adapter pipeline")
+                data = json.loads(result.stdout)
+                expect(tuple(data["counts"][k] for k in ("ACTION_REQUIRED", "RISK_ALERT", "SUPPRESS"))
+                       == counts, "pipeline outcomes")
+
+    for source in ("needs-me", "opc"):
+        expect_error("adapt", "--from", source, path.parent / "missing")
+        path.write_bytes(b"\xff")
+        expect_error("adapt", "--from", source, path)
+    for raw in ("{", "[]", "{}", '{"id":"test","status":"active","artifacts":[{}]}'):
+        (folder / "z.json").write_text(raw, encoding="utf-8")
+        expect_error("adapt", "--from", "opc", path.parent)
+
+
 def main():
     decision = load("decision-required.json")
     waiting = load("internal-waiting.json")
@@ -292,6 +518,12 @@ def main():
         test_output_failures()
         test_streaming(path, completion)
         test_batch(path, decision, risk)
+        test_digest(path, decision, risk)
+        test_checklist_digest(path)
+        test_markdown(path, decision)
+        test_opc_gates(path)
+        test_opc_sanitizing(path)
+        test_adapters(path)
 
     print("ATTENTION_INBOX_TEST_OK")
 
