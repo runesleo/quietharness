@@ -27,6 +27,20 @@ echo '{"last_assistant_message":"改完了，测试通过。"}' \
   | SESSION_HOOKS_LANG=zh python3 hooks/archive_readiness_nudge.py
 ```
 
+## 钩子体检与模拟（Python 3.9+）
+
+在 `labs/session-hooks` 下运行 [Hook Doctor](scripts/doctor.py)：
+
+```bash
+scripts/doctor.py                                      # 只读检查 ~/.claude/settings.json、清单和状态目录
+scripts/doctor.py --hooks-dir hooks --simulate          # 直接试跑仓库里的脚本，无需安装
+scripts/doctor.py --settings ~/.claude/settings.json --hooks-dir ~/.claude/hooks --json --strict
+```
+
+清单按 `--checklist`、设置里的 `env.NEEDS_ME_PATH`、同名环境变量、`~/.claude/needs-me.md` 的顺序选取。默认输出文本，也可用 `--format markdown` 或 `--json`。检查通过返回 0，失败返回 1（`--strict` 下警告也返回 1），参数错误返回 2。
+
+只有 `--simulate` 会执行脚本。每个用例使用临时脚本副本、工作目录、HOME、状态目录和合成清单，检查异常输入和正常事件。直接执行的脚本按首行指定的解释器运行，其他 Python 脚本用当前解释器运行。模拟不重放设置中的命令参数。设置文件和读入的完整脚本各限 1 MiB，每次模拟的标准输出和标准错误各限 256 KiB。默认每次超时 5 秒（`--timeout`），超过 1500 毫秒会警告（`--latency-budget-ms`）。临时环境无法限制脚本访问绝对路径，请只模拟可信脚本。
+
 ## 安装
 
 ```bash
@@ -132,7 +146,7 @@ cp hooks/*.py ~/.claude/hooks/
 
 ## 已验证
 
-`python3 tests/run.py` 用临时 HOME 喂合成事件，33 个用例全部通过（`SESSION_HOOKS_TESTS_OK 33`，Python 3.9 / 3.13）。三个钩子作者每天在用；这证明的是钩子行为可重复，不代表在你的 Claude Code 版本上一定拿得到同样的事件字段。
+`python3 tests/run.py` 用临时 HOME 喂合成事件，57 个用例全部通过（`SESSION_HOOKS_TESTS_OK 57`，Python 3.9 / 3.13）。三个钩子作者每天在用；这证明的是钩子行为可重复，不代表在你的 Claude Code 版本上一定拿得到同样的事件字段。
 
 ## 接下来
 

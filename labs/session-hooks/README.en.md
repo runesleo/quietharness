@@ -26,6 +26,20 @@ python3 tests/run.py          # throwaway dirs only; never touches your real Cla
 echo '{"last_assistant_message":"Done, tests pass."}' | python3 hooks/archive_readiness_nudge.py
 ```
 
+## Hook Doctor and dry runs (Python 3.9+)
+
+Run [Hook Doctor](scripts/doctor.py) from `labs/session-hooks`.
+
+```bash
+scripts/doctor.py                                      # read-only audit of ~/.claude/settings.json, checklist and state
+scripts/doctor.py --hooks-dir hooks --simulate          # try the bundled scripts without installing
+scripts/doctor.py --settings ~/.claude/settings.json --hooks-dir ~/.claude/hooks --json --strict
+```
+
+Checklist precedence is `--checklist`, then `env.NEEDS_ME_PATH` in settings, then the environment variable, then `~/.claude/needs-me.md`. Output defaults to text. Use `--format markdown` or `--json` for reports. Exit codes are 0 for success, 1 for failures (also warnings with `--strict`) and 2 for usage errors.
+
+Only `--simulate` executes scripts. Each malformed input or realistic event gets a temporary script copy, working directory, HOME, state directory and synthetic checklist. Direct scripts run via their shebang. Other Python scripts use the current interpreter. Simulations omit command arguments from settings. Settings files and full script copies are limited to 1 MiB each. Each simulation allows up to 256 KiB each on stdout and stderr. Each case times out after 5 seconds (`--timeout`) and warns above 1500 ms (`--latency-budget-ms`). **Only simulate trusted scripts.** The temporary environment cannot prevent access to absolute paths.
+
 ## Install
 
 ```bash
@@ -131,7 +145,7 @@ Not a task system, a reminder service or an archiving tool. Each hook does one t
 
 ## Verified
 
-`python3 tests/run.py` feeds synthetic events with a throwaway HOME; all 33 cases pass (`SESSION_HOOKS_TESTS_OK 33`, Python 3.9 / 3.13). The author runs all three hooks daily. This shows the hook behaviour is repeatable, not that your Claude Code version sends the same event fields.
+`python3 tests/run.py` feeds synthetic events with a throwaway HOME; all 57 cases pass (`SESSION_HOOKS_TESTS_OK 57`, Python 3.9 / 3.13). The author runs all three hooks daily. This shows the hook behaviour is repeatable, not that your Claude Code version sends the same event fields.
 
 ## Roadmap
 

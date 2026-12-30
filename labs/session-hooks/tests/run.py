@@ -477,6 +477,367 @@ def closed_output_pipe_exits_zero():
     expect(not (Path(TMP) / "closed-seen" / "closed.json").exists(), "undelivered items marked seen")
 
 
+# ---------- doctor ----------
+
+def doctor(*args, code=0, env=None, output="json"):
+    home = Path(TMP) / "doctor-home"
+    home.mkdir(exist_ok=True)
+    base = {"HOME": str(home), "PATH": os.environ.get("PATH", os.defpath)}
+    base.update(env or {})
+    command = [sys.executable, str(LAB / "scripts/doctor.py"), *map(str, args)]
+    if output == "json":
+        command.append("--json")
+    proc = subprocess.run(command, env=base, cwd=LAB, capture_output=True, text=True, timeout=20)
+    expect(proc.returncode == code, (args, proc.returncode, proc.stdout, proc.stderr))
+    if code == 2:
+        expect("usage:" in proc.stderr, proc.stderr)
+        return
+    expect(not proc.stderr, proc.stderr)
+    if output != "json":
+        return proc.stdout
+    data = json.loads(proc.stdout)
+    results = data["checks"] + data["simulations"]
+    expect(data["schema_version"] == 1, data)
+    for item in results:
+        expect({"id", "category", "target", "severity", "message", "remediation"} <= item.keys(), item)
+        expect(bool(item["remediation"]) == (item["severity"] in ("warn", "fail")), item)
+    for level in ("pass", "info", "warn", "fail"):
+        expect(data["summary"][level] == sum(i["severity"] == level for i in results), data)
+    expect(data["summary"]["simulations_run"] == len(data["simulations"]), data)
+    return data
+
+
+def settings_for(command):
+    entry = {"type": "command", "command": command}
+    return {"hooks": {event: [{"hooks": [entry]}] for event in ("SessionStart", "UserPromptSubmit", "Stop")}}
+
+
+def settings_file(config):
+    path = Path(TMP) / "doctor-settings.json"
+    path.write_text(json.dumps(config), encoding="utf-8-sig")
+    return path
+
+
+def custom_hook(name, source):
+    folder = Path(TMP) / "synthetic hooks"
+    folder.mkdir(exist_ok=True)
+    path = folder / name
+    path.write_text(source, encoding="utf-8")
+    return settings_file(settings_for(f'python3 "{path}"'))
+
+
+@case
+def doctor_default_settings_and_directory():
+    home = Path(TMP) / "doctor-install"
+    config = home / ".claude"
+    config.mkdir(parents=True)
+    (config / "hooks").symlink_to(HOOKS)
+    (config / "settings.json").write_bytes((LAB / "examples/settings.example.json").read_bytes())
+    (config / "needs-me.md").write_bytes(EXAMPLE.read_bytes())
+    env = {"HOME": str(home), "NEEDS_ME_PATH": str(home / "missing")}
+    data = doctor("--strict", env=env)
+    expect(data["status"] == "ok" and not data["simulations"], data)
+    expect(any("Unchecked items: 3" in c["message"] for c in data["checks"]), data)
+    data = doctor("--settings", "~/.claude/settings.json", "--hooks-dir", HOOKS,
+                  "--checklist", home / "other", "--simulate", "--strict", env=env)
+    expect(data["status"] == "ok" and len(data["simulations"]) == 13, data)
+    expect(any(c["id"] == "checklist.missing" for c in data["checks"]), data)
+
+
+@case
+def doctor_real_hooks_and_state_isolation():
+    home = Path(TMP) / "doctor-isolation"
+    home.mkdir()
+    source = home / "checklist"
+    source.write_text("- [ ] Synthetic private text", encoding="utf-8")
+    env = {"HOME": str(home), "NEEDS_ME_PATH": str(source), "NEEDS_ME_SEEN_DIR": str(home / "seen"),
+           "TITLE_NUDGE_STATE_DIR": str(home / "state"), "TITLE_NUDGE_DISABLED": "1",
+           "ARCHIVE_CHECK_DISABLED": "1", "SESSION_HOOKS_LANG": "zh", "NEEDS_ME_MAX_EMIT": "1"}
+    data = doctor("--hooks-dir", HOOKS, "--simulate", "--strict", env=env)
+    runs = data["simulations"]
+    expect(data["config"]["checklist"] == str(source) and len(runs) == 13, data)
+    for script in HOOKS.glob("*.py"):
+        names = {r["case"] for r in runs if r["target"] == str(script)}
+        expect({"empty_stdin", "malformed_json", "bom_empty_object"} <= names, names)
+    expect(all(r["duration_ms"] >= 0 and r["severity"] == "pass" for r in runs), runs)
+    expect(list(home.iterdir()) == [source] and source.read_text() == "- [ ] Synthetic private text", home)
+    expect("Synthetic private text" not in json.dumps(data), "checklist contents leaked")
+
+
+@case
+def doctor_output_formats():
+    text = doctor("--hooks-dir", HOOKS, output="text")
+    expect("Doctor" in text and "pass=" in text and "Findings" in text, text)
+    md = doctor("--format", "markdown", "--hooks-dir", HOOKS, "--simulate", output="markdown")
+    expect("## Summary" in md and "| pass |" in md and "## Simulations" in md and "Duration (ms)" in md, md)
+    raw = doctor("--format", "json", "--hooks-dir", HOOKS, output="raw")
+    expect(json.loads(raw) == doctor("--hooks-dir", HOOKS), raw)
+
+
+@case
+def doctor_bad_settings():
+    path = settings_file([])
+    for raw in (b"[]", b"{broken", b'{"hooks":NaN}', b"\xff", b'{"hooks":null}', b'{"hooks": {"Stop":[]}}'):
+        path.write_bytes(raw)
+        data = doctor("--settings", path, code=1)
+        expect(data["status"] == "fail", data)
+    for group in (None, {"matcher": [], "hooks": [{}]}, {"hooks": {}}, {"hooks": [None]},
+                  {"hooks": [{"type": "command", "command": " "}]},
+                  {"hooks": [{"type": "command", "command": "python3 '"}]}):
+        doctor("--settings", settings_file({"hooks": {"Stop": [group]}}), code=1)
+    for bad in (True, 0, -1, "5", None):
+        config = settings_for(f"python3 {HOOKS}/needs_me_surface.py")
+        config["hooks"]["Stop"][0]["hooks"][0]["timeout"] = bad
+        doctor("--settings", settings_file(config), code=1)
+
+
+@case
+def doctor_env_checks():
+    config = settings_for(f"python3 {HOOKS}/needs_me_surface.py")
+    config["env"] = {"SESSION_HOOKS_LANG": "other", "NEEDS_ME_PATH": ""}
+    data = doctor("--settings", settings_file(config), code=1)
+    expect({"settings.language", "settings.checklist"} <= {c["id"] for c in data["checks"]}, data)
+
+
+@case
+def doctor_missing_and_invalid_scripts():
+    missing = settings_file(settings_for(f"python3 {TMP}/missing.py"))
+    doctor("--settings", missing, code=1)
+    path = custom_hook("bad.py", "if :")
+    data = doctor("--settings", path, "--simulate", code=1)
+    expect(not data["simulations"] and "Syntax error" in str(data), data)
+    direct = Path(TMP) / "direct.py"
+    direct.write_text("#!/usr/bin/env python3\npass\n", encoding="utf-8")
+    direct.chmod(0o644)
+    doctor("--settings", settings_file(settings_for(str(direct))), code=1)
+    direct.chmod(0o755)
+    doctor("--settings", settings_file(settings_for(str(direct))), "--strict")
+
+
+@case
+def doctor_relative_and_missing_event_strict():
+    config = settings_for("python3 hooks/needs_me_surface.py")
+    del config["hooks"]["Stop"]
+    path = settings_file(config)
+    data = doctor("--settings", path)
+    expect(data["status"] == "warn", data)
+    warnings = {c["id"] for c in data["checks"] if c["severity"] == "warn"}
+    expect(warnings == {"settings.event", "command.relative"}, warnings)
+    doctor("--settings", path, "--strict", code=1)
+
+
+@case
+def doctor_special_files_and_state():
+    folder = Path(TMP) / "doctor-special"
+    folder.mkdir()
+    broken = folder / "broken.py"
+    broken.symlink_to(folder / "gone")
+    pipe = folder / "pipe.py"
+    os.mkfifo(pipe)
+    for path in (folder, broken, pipe):
+        doctor("--settings", path, code=1)
+        doctor("--hooks-dir", HOOKS, "--checklist", path, code=1)
+    data = doctor("--hooks-dir", folder, "--simulate", code=1)
+    expect(data["summary"]["fail"] == 2 and data["summary"]["warn"] == 3, data)
+    state = folder / ".local/state/claude-session-hooks"
+    state.parent.mkdir(parents=True)
+    state.symlink_to(folder / "gone")
+    doctor("--hooks-dir", HOOKS, env={"HOME": str(folder)}, code=1)
+
+
+@case
+def doctor_custom_hook_isolated():
+    path = custom_hook("probe.py", """
+import os, sys
+from pathlib import Path
+root = Path.cwd()
+assert Path.home() == root / "home"
+assert Path(os.environ["XDG_STATE_HOME"]) == root / "state"
+assert Path(os.environ["NEEDS_ME_PATH"]).read_text().count("- [ ]") == 2
+assert "TITLE_NUDGE_STATE_DIR" not in os.environ
+assert Path(__file__).resolve().parent.parent == root
+(root / "fresh").touch(exist_ok=False)
+""")
+    data = doctor("--settings", path, "--simulate", env={"TITLE_NUDGE_STATE_DIR": TMP})
+    expect(len(data["simulations"]) == 4 and data["status"] == "ok", data)
+
+
+@case
+def doctor_crash_traceback_and_contract_failures():
+    for name, source in (("crash.py", "raise RuntimeError()"),
+                         ("trace.py", "import sys; print('Traceback (most recent call last):', file=sys.stderr)"),
+                         ("archive_readiness_nudge.py", "print('invalid JSON')"),
+                         ("session_title_nudge.py", "pass"), ("needs_me_surface.py", "pass")):
+        data = doctor("--settings", custom_hook(name, source), "--simulate", code=1)
+        expect(data["simulations"][-1]["severity"] == "fail", data)
+
+
+@case
+def doctor_timeout_and_latency():
+    path = custom_hook("slow.py", "import time; time.sleep(0.1)")
+    data = doctor("--settings", path, "--simulate", "--timeout", "0.02", code=1)
+    expect(all("Timeout" in r["message"] for r in data["simulations"]), data)
+    data = doctor("--settings", path, "--simulate", "--latency-budget-ms", "5")
+    expect(data["status"] == "warn" and data["summary"]["warn"] == 4, data)
+
+
+@case
+def doctor_usage_errors():
+    for option, value in (("--timeout", "0"), ("--timeout", "-2"), ("--timeout", "nan"), ("--timeout", "inf"),
+                          ("--latency-budget-ms", "0"), ("--latency-budget-ms", "1.5"),
+                          ("--format", "invalid"), ("--format", "markdown")):
+        doctor(option, value, code=2)
+
+
+@case
+def doctor_bounded_files_and_binary_header():
+    path = settings_file(settings_for("python3 hooks/needs_me_surface.py"))
+    with path.open("ab") as stream:
+        stream.write(b" " * (1024 * 1024))
+    data = doctor("--settings", path, code=1)
+    expect("1 MiB" in data["checks"][0]["message"], data)
+    path = custom_hook("large.py", "#" * (1024 * 1024 + 1))
+    data = doctor("--settings", path, "--simulate", code=1)
+    expect("1 MiB" in str(data) and not data["simulations"], data)
+    binary = Path(TMP) / "binary"
+    with binary.open("wb") as stream:
+        stream.truncate(8 * 1024 * 1024)
+    binary.chmod(0o700)
+    data = doctor("--settings", settings_file(settings_for(str(binary))), "--simulate")
+    expect(not data["simulations"], data)
+
+
+@case
+def doctor_output_limits():
+    for stream in ("stdout", "stderr"):
+        path = custom_hook("large_output.py", f"import sys; sys.{stream}.write('x' * 262145)")
+        data = doctor("--settings", path, "--simulate", code=1)
+        expect(all(stream in r["message"] and "256 KiB" in r["message"]
+                   for r in data["simulations"]), data)
+    path = custom_hook("exact.py", "import sys; sys.stderr.write('x' * 262144); print('y' * 262143)")
+    doctor("--settings", path, "--simulate", "--strict")
+
+
+@case
+def doctor_kills_descendants():
+    import fcntl
+
+    lock = Path(TMP) / "descendant.lock"
+    for action in ("pass", "print('x' * 262145)"):
+        path = custom_hook("descendant.py", f"""
+import fcntl, os, signal, time
+if os.fork() == 0:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    with open({str(lock)!r}, 'a') as stream:
+        fcntl.flock(stream, fcntl.LOCK_SH)
+        {action}
+        time.sleep(6)
+""")
+        data = doctor("--settings", path, "--simulate", "--timeout", "0.3", code=1)
+        message = "Timeout" if action == "pass" else "output limit"
+        expect(all(message in r["message"] for r in data["simulations"]), data)
+        with lock.open() as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@case
+def doctor_env_wrappers_and_python_flags():
+    for command in ("env FOO=bar python3 missing.py", "/usr/bin/env -u FOO python3 missing.py",
+                    "env -S 'python3 missing.py'", "env FOO=bar"):
+        data = doctor("--settings", settings_file(settings_for(command)), "--simulate", code=1)
+        expect(not data["simulations"], data)
+    command = f"/usr/bin/env -u FOO BAR=baz python3 -Bu -sE -- {HOOKS}/session_title_nudge.py"
+    data = doctor("--settings", settings_file(settings_for(command)), "--strict", "--simulate")
+    expect(len(data["simulations"]) == 4, data)
+
+
+@case
+def doctor_compile_before_simulating():
+    for source in ("return 1", "break"):
+        path = custom_hook("invalid.py", source)
+        data = doctor("--settings", path, "--simulate", code=1)
+        expect("Syntax error" in str(data) and not data["simulations"], data)
+
+
+@case
+def doctor_direct_shebang_and_invocation():
+    path = Path(TMP) / "shebang.py"
+    settings = settings_file(settings_for(str(path)))
+    for header in ("", "#!/missing/interpreter", "#!/usr/bin/env missing-synthetic-interpreter"):
+        path.write_text(header + "\npass\n")
+        path.chmod(0o700)
+        data = doctor("--settings", settings, "--simulate", code=1)
+        expect("shebang" in str(data) and not data["simulations"], data)
+    path.write_text("#!/bin/false\npass\n")
+    config = settings_for(str(path))
+    config["hooks"]["Stop"] = [{"hooks": [{"type": "command", "command": f"python3 {path}"}]}]
+    data = doctor("--settings", settings_file(config), "--simulate", code=1)
+    expect(data["summary"]["fail"] == 4 and len(data["simulations"]) == 8, data)
+
+
+@case
+def doctor_env_types_and_relative_checklist():
+    config = settings_for(f"python3 {HOOKS}/needs_me_surface.py")
+    config["env"] = {"BOOL": True, "INT": 1, "LIST": [], "DICT": {}, "NEEDS_ME_PATH": "relative.md"}
+    data = doctor("--settings", settings_file(config), code=1)
+    expect({c["target"] for c in data["checks"] if c["severity"] == "fail"} ==
+           {"BOOL", "INT", "LIST", "DICT"}, data)
+    expect(data["summary"]["warn"] == 1 and data["config"]["checklist"] == str(LAB / "relative.md"), data)
+
+
+@case
+def doctor_normalizes_language():
+    config = settings_for(f"python3 {HOOKS}/needs_me_surface.py")
+    config["env"] = {"SESSION_HOOKS_LANG": " ZH "}
+    doctor("--settings", settings_file(config), "--strict")
+
+
+@case
+def doctor_safe_reports():
+    bad = "bad\n# [link](url)|<tag>*\x1b\ud800"
+    path = settings_file({"hooks": {bad: []}})
+    for fmt in ("text", "markdown"):
+        report = doctor("--settings", path, "--format", fmt, code=1, output=fmt)
+        expect("bad\n" not in report and "\x1b" not in report and "ud800" in report, report)
+        if fmt == "markdown":
+            expect(r"\# \[link\]\(url\)\|\<tag\>\*" in report, report)
+
+
+@case
+def doctor_strict_context_output():
+    for name, text in (("needs_me_surface.py", "candidate coverage Synthetic item"),
+                       ("session_title_nudge.py", "Session title check")):
+        wrong = {"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": text}}
+        for output in (text, json.dumps(wrong), json.dumps({"hookSpecificOutput": []})):
+            path = custom_hook(name, f"print({output!r})")
+            data = doctor("--settings", path, "--simulate", code=1)
+            expect(data["simulations"][-1]["severity"] == "fail", data)
+
+
+@case
+def doctor_strict_utf8():
+    for fd in (1, 2):
+        path = custom_hook("needs_me_surface.py", f"import os; os.write({fd}, bytes([255]))")
+        data = doctor("--settings", path, "--simulate", code=1)
+        expect(all("UTF-8" in r["message"] for r in data["simulations"]), data)
+
+
+@case
+def doctor_strict_archive_output():
+    path = custom_hook("archive_readiness_nudge.py", """
+import sys
+data = sys.stdin.read()
+if "Archive check" in data:
+    print("[]")
+elif "last_assistant_message" in data:
+    print('{"decision":"block","reason":" "}')
+else:
+    print('{"decision":"block","reason":"unexpected"}')
+""")
+    data = doctor("--settings", path, "--simulate", code=1)
+    expect(data["summary"]["fail"] == 5, data)
+
+
 def main():
     global TMP
     with tempfile.TemporaryDirectory() as tmp:
