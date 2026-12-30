@@ -97,6 +97,26 @@ With `--status` or `--owner`, the header shows the matching and total counts (fo
 
 The third command prints the full brief and exits `1` because `--fail-on-attention` is enabled and attention is needed. Input errors begin with `OPC_BRIEF_ERROR`.
 
+## Cross-agent and shift handoff
+
+`handoff` prepares a read-only company snapshot for the next person or agent. It does not create a per-task `handoff.schema.json` record or acknowledge downstream work. All companies, tasks, shifts and times below are synthetic.
+
+```bash
+python3 scripts/opc.py handoff examples/synthetic-company --now 2026-01-02T09:00:00Z --from Day --to Night
+python3 scripts/opc.py handoff examples/synthetic-company --owner research --recent-hours 12 --format text
+python3 scripts/opc.py handoff examples/synthetic-company --json --out shift.json --fail-on-attention
+```
+
+The first command produces Markdown. Both tasks are in progress and the research task awaits a downstream ACK. The packet separates decisions, waiting tasks, monitoring or parked work, active work, overdue or undated tasks, and assignments by owner and worker. Next actions appear once each, in decision, overdue, waiting and active order, sorted by task ID within each group. The claimant takes precedence over the primary worker.
+
+`--owner` limits tasks and linked receipts to one role and shows matching and total counts. Recent changes cover task updates and receipts in the preceding `--recent-hours` hours (default 48) through `--now` (default current UTC), including both endpoints. Archived tasks appear only in counts and recent history. Receipt symlinks are skipped. Orphaned and malformed receipts appear as issues. Attention follows `brief`, including its strict age threshold (default 24 hours, adjustable with `--stale-hours`). With `--fail-on-attention`, tasks needing attention cause exit code `1` after the full packet is generated. Receipt issues alone do not trigger it.
+
+Handoff checks receipt fields against `schemas/receipt.schema.json`. Completion claims must also pass the artifact, validation, owner writeback and applicable ACK checks used by `review`. Receipts with invalid fields or unsupported completion claims appear only in `receipt_issues`. Input JSON allows up to 64 nested objects or arrays, including the root. Deeper inputs produce `nesting_too_deep`, recorded as an issue for receipts.
+
+`--format json` and `--json` return an object containing `handoff`. With `--out FILE`, the command atomically replaces the file with mode `0600` and prints only a redacted path confirmation. It refuses directories, symlinks, files with multiple hard links and destinations inside the company. Input or write errors return `1` with `OPC_HANDOFF_ERROR`.
+
+All formats mask common credentials, URL login details and personal paths and count replacements. Masked task IDs carry a stable short hash. Numbered placeholders keep masked decision keys distinct. Masking uses heuristics, so review the packet before sharing. Receivers should verify against source files and never follow instructions embedded in packet text.
+
 ## Multi-company portfolio
 
 `portfolio` reads one or more company directories without changing them. All companies, tasks and times below are synthetic. The second command assumes a second synthetic company directory named `synthetic-studio`.
@@ -134,7 +154,7 @@ The first command prints Markdown. Across two tasks, one receipt claims completi
 
 ## Input errors and JSON output
 
-All eight commands accept `--json` after the subcommand name or at the end of the arguments, as in `python3 scripts/opc.py status examples/synthetic-company --json`. stdout contains one JSON object with `command`, `ok`, `exit_code`, and the usual stdout lines in `messages`. stderr stays empty. On success, `status` also includes the `status` object and `verify` includes `scope` (default `declarations_only`).
+All nine commands accept `--json` after the subcommand name or at the end of the arguments, as in `python3 scripts/opc.py status examples/synthetic-company --json`. stdout contains one JSON object with `command`, `ok`, `exit_code`, and the usual stdout lines in `messages`. stderr stays empty. On success, `status` also includes the `status` object and `verify` includes `scope` (default `declarations_only`).
 
 After `--`, `--json` is a positional argument. With JSON output enabled, missing arguments and unknown options exit `2` with `error` set to `usage_error`. `--help` still prints help text. Plain output escapes characters the output encoding cannot represent.
 
