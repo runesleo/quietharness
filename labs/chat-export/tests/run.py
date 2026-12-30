@@ -9,7 +9,9 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import common  # noqa: E402
@@ -17,6 +19,7 @@ import export_claude  # noqa: E402
 import export_codex  # noqa: E402
 import export_cursor  # noqa: E402
 import export_grok  # noqa: E402
+import search  # noqa: E402
 
 KEY = "sk-" + "a" * 30
 
@@ -85,8 +88,8 @@ def test_redaction(tmp):
            "existing API-key, GitHub-token and assignment redaction must remain")
 
 
-def test_claude(tmp):
-    jsonl(tmp / "src/proj/s1.jsonl", [
+def make_claude(path):
+    jsonl(path, [
         {"type": "user", "sessionId": "s1", "timestamp": "2026-10-01T00:00:00Z", "cwd": "/w",
          "message": {"content": "<system-reminder>injected</system-reminder>How do I ship?"}},
         {"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "hidden"},
@@ -96,6 +99,10 @@ def test_claude(tmp):
         {"type": "assistant", "message": {"content": [{"type": "text", "text":
                                                                "Then run tests.\n" + fake_pem("RSA PRIVATE KEY") + "\nDone."}]}},
     ])
+
+
+def test_claude(tmp):
+    make_claude(tmp / "src/proj/s1.jsonl")
     run(export_claude, ["--src", str(tmp / "src"), "--dest", str(tmp / "out")])
     text = only_md(tmp / "out")
     expect("How do I ship?" in text and "Then run tests." in text and "Done." in text,
@@ -114,16 +121,20 @@ def test_claude(tmp):
     expect((tmp / "out").stat().st_mode & 0o077 == 0, "claude: export dir must be owner-only")
 
 
-def test_codex_rollout_keeps_final_answer(tmp):
+def make_codex(path):
     msg = lambda role, text: {"type": "response_item", "payload": {"type": "message", "role": role,  # noqa: E731
                                                                    "content": [{"type": "text", "text": text}]}}
-    jsonl(tmp / "sessions/rollout-2026-10-01-abcdef12.jsonl", [
+    jsonl(path, [
         {"type": "session_meta", "payload": {"id": "sess-1", "cwd": "/w", "timestamp": "2026-10-01T00:00:00Z"}},
         msg("developer", "system prompt"),
         msg("user", "<environment_context>env</environment_context>Fix the bug"),
         msg("assistant", "Let me look first."),
         msg("assistant", "Final: the bug was an off-by-one."),
     ])
+
+
+def test_codex_rollout_keeps_final_answer(tmp):
+    make_codex(tmp / "sessions/rollout-2026-10-01-abcdef12.jsonl")
     run(export_codex, ["--src", str(tmp / "sessions"), "--no-threads", "--dest", str(tmp / "out")])
     text = only_md(tmp / "out")
     expect("Final: the bug was an off-by-one." in text, "codex: final answer after a progress note must survive")
@@ -145,8 +156,9 @@ def test_codex_thread_history(tmp):
     expect("Plan the release" in text and "Release plan: three steps" in text, "codex: thread history exported")
 
 
-def test_cursor_app(tmp):
-    db = sqlite3.connect(tmp / "state.vscdb")
+def make_cursor(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path)
     db.execute("CREATE TABLE cursorDiskKV(key, value)")
     db.execute("INSERT INTO cursorDiskKV VALUES('composerData:c1', ?)", (json.dumps({
         "name": "Refactor", "createdAt": 1790000000000, "lastUpdatedAt": 1,
@@ -155,20 +167,29 @@ def test_cursor_app(tmp):
         {"type": 1, "text": "<user_info>os</user_info><user_query>Rename the module</user_query>"}),))
     db.execute("INSERT INTO cursorDiskKV VALUES('bubbleId:c1:b2', ?)", (json.dumps({"type": 2, "text": "Renamed."}),))
     db.commit()
+    db.close()
+
+
+def test_cursor_app(tmp):
+    make_cursor(tmp / "state.vscdb")
     run(export_cursor, ["--app-db", str(tmp / "state.vscdb"), "--cli-root", str(tmp / "none"),
                         "--dest", str(tmp / "out")])
     text = only_md(tmp / "out")
     expect("Rename the module" in text and "Renamed." in text and "user_info" not in text, "cursor: app chat exported")
 
 
-def test_grok(tmp):
+def make_grok(path):
     name = "sand.client.slice.account.x.transcript.replicas.conv-1234abcd"
-    blob = tmp / "blobs" / (base64.b32encode(name.encode()).decode().rstrip("=").lower() + ".blob")
+    blob = path / (base64.b32encode(name.encode()).decode().rstrip("=").lower() + ".blob")
     blob.parent.mkdir(parents=True)
     body = (json.dumps({"kind": "message", "role": "user", "content": "Question", "timestampMs": 1790000000000})
             + json.dumps({"kind": "send-message", "message": {"type": "text", "content": f"Answer {KEY}"},
                           "timestampMs": 1790000001000}))
     blob.write_bytes(b"\x00\x01header" + body.encode())
+
+
+def test_grok(tmp):
+    make_grok(tmp / "blobs")
     run(export_grok, ["--blob-dir", str(tmp / "blobs"), "--dest", str(tmp / "out")])
     text = only_md(tmp / "out")
     expect("Question" in text and "Answer" in text and KEY not in text, "grok: both sides exported, key redacted")
@@ -263,11 +284,234 @@ def test_export_all(tmp):
     expect("cursor: " in failed.stderr and "grok:" in failed.stdout, "must report failure and continue")
 
 
+def invoke_search(home, *args, code=0):
+    proc = subprocess.run([sys.executable, search.__file__, *args], cwd=home,
+                          env=dict(os.environ, HOME=str(home)), capture_output=True, text=True)
+    expect(proc.returncode == code, f"{args}: exit {proc.returncode}, {proc.stderr}")
+    if code:
+        expect("error:" in proc.stderr and not proc.stdout and "Traceback" not in proc.stderr,
+               f"expected usage error for {args}")
+    return proc.stdout
+
+
+def test_search_roundtrip(home):
+    make_claude(home / ".claude/projects/proj/s1.jsonl")
+    make_codex(home / ".codex/sessions/rollout-2026-10-01-abcdef12.jsonl")
+    make_cursor(home / export_cursor.APP_DB.relative_to(Path.home()))
+    store = home / ".cursor/chats/sample/agent/store.db"
+    store.parent.mkdir(parents=True)
+    db = sqlite3.connect(store)
+    db.executescript("CREATE TABLE meta(key, value); CREATE TABLE blobs(id, data);")
+    meta = json.dumps({"latestRootBlobId": "ff", "name": "Synthetic CLI"}).encode().hex()
+    db.execute("INSERT INTO meta VALUES('0', ?)", (meta,))
+    db.execute("INSERT INTO blobs VALUES('ff', ?)", (bytes.fromhex("0102"),))
+    for key, role, content in (("01", "user", "Inspect"), ("02", "assistant", "Checked")):
+        blob = json.dumps({"role": role, "content": content}).encode()
+        db.execute("INSERT INTO blobs VALUES(?, ?)", (key, blob))
+    db.commit()
+    db.close()
+    make_grok(home / export_grok.BLOB_DIR.relative_to(Path.home()))
+    script = Path(search.__file__).with_name("export_all.py")
+    subprocess.run([sys.executable, str(script)], cwd=home, env=dict(os.environ, HOME=str(home)),
+                   check=True, stdout=subprocess.PIPE)
+    report = json.loads(invoke_search(home, "--json"))
+    root = home / ".local/share/chat-export"
+    expect(report["root"] == str(root) and report["stats"]["total_files_scanned"] == 5,
+           "search should read default export directory and ignore watermarks")
+    for source, question, answer in (("claude", "ship", "run tests"), ("codex", "fix", "off-by-one"),
+                                     ("cursor-cli", "Inspect", "Checked"),
+                                     ("cursor-app", "module", "Renamed."), ("grok-bot", "Question", "Answer")):
+        result, = json.loads(invoke_search(home, "--format", "json", question, answer))["results"]
+        expect(result["source"] == source and result["turns"] == 1, f"{source}: export round trip")
+        expect(root / result["path"] == Path(result["absolute_path"]), "incorrect archive path")
+        expect([m["role"] for m in result["matches"]] == ["user", "assistant"], "roles lost")
+        expect(KEY not in str(result), "must search redacted Markdown only")
+
+
+def test_search_turns(home):
+    user = "提问\n````md\n## Turn 1\n```\n~~~\n**Assistant:**\n## Turn 2 (skipped: demo)\n`````"
+    answer = "回复\n~~~\n## Turn 1\n## Turn 2\n**User:**\n**Assistant:**\n~~~~"
+    second = "again\n## Turn 1\n**User:**\nagain"
+    chat = common.render("claude", "demo", [
+        {"user": user, "assistant": [answer]},
+        {"user": second, "assistant": ["again"]},
+    ])
+    for newline in ("\r", "\r\n"):
+        encoded = "\ufeff" + chat.replace("\n", newline)
+        _, turns = search.parse_markdown(encoded)
+        expect(len(turns) == 2 and turns[0]["user"] == user and turns[0]["assistant"] == answer
+               and turns[1]["user"] == second, "fences, repeated headings or newline normalization")
+    (home / "bom.md").write_bytes(encoded.encode())
+    (home / "truncated.md").write_text(chat.rsplit("**Assistant:**", 1)[0])
+    (home / "missing.md").write_text(chat.replace("**User:**", "unexpected\n**User:**", 1))
+    (home / "count.md").write_text(chat.replace("turns: 2", "turns: 3"))
+    (home / "empty.md").write_text(common.render("claude", "empty", []))
+    report = json.loads(invoke_search(home, "--root", str(home), "--json"))
+    counts = {r["path"]: r["turns"] for r in report["results"]}
+    expect(counts == {"bom.md": 2, "truncated.md": 1, "missing.md": 1, "count.md": 2, "empty.md": 0}
+           and report["stats"]["warnings"] == {"incomplete_sessions": 3}, "recovery and zero turns")
+    matched = json.loads(invoke_search(home, "--root", str(home), "--json", "again"))
+    expect(matched["stats"]["matched_turns"] == 3 and
+           all([m["turn"] for m in r["matches"]] == [2, 2] for r in matched["results"]),
+           "each recovered turn counts once across roles")
+
+
+def test_search_dates(home):
+    early = "2026-10-02T01:59:59.999999998+02:00"
+    late = "2026-10-01T23:59:59.999999999Z"
+    for name, stamp in (("a", early), ("b", late)):
+        (home / (name + ".md")).write_text(common.render("claude", name, [], timestamp=stamp))
+
+    def report(*args):
+        return json.loads(invoke_search(home, "--root", str(home), "--json", *args))
+
+    both = report("--until", "2026-10-01")
+    expect([r["session_id"] for r in both["results"]] == ["b", "a"] and
+           both["stats"]["date_range"] == {"earliest": early, "latest": late}, "nanosecond ordering")
+    expect(report("--until", early)["results"] == both["results"][1:] and
+           report("--since", late)["results"] == both["results"][:1], "nanosecond boundaries")
+    expect(search.parse_timestamp("2026-10-01T00:00:00.12Z")[1] == 120_000_000, "fraction padding")
+
+
+def test_search_entries(home):
+    broken = mock.Mock()
+    broken.is_symlink.side_effect = OSError("synthetic")
+    sibling = mock.Mock(path=str(home / "ok.md"))
+    sibling.name = "ok.md"
+    sibling.is_symlink.return_value = sibling.is_dir.return_value = False
+    sibling.is_file.return_value = True
+    warnings = Counter()
+    with mock.patch.object(search.os, "scandir") as scan:
+        scan.return_value.__enter__.return_value = [broken, sibling]
+        expect(list(search.archive_files(home, warnings)) == [home / "ok.md"]
+               and warnings == {"unreadable_entries": 1}, "entry error must preserve siblings")
+
+
+def test_search_output(home):
+    payload = "中文 ![diagram](demo) [link](demo) <b> ``code``\x1b[31m\x07"
+    name = "demo\n# file.md"
+    (home / name).write_text(common.render("claude", "demo", [
+        {"user": payload, "assistant": ["x" * 30 + "complete" + "y" * 30]},
+    ], title=payload, cwd="/demo/[test]\x07"))
+
+    def cli(*args):
+        return invoke_search(home, "--root", str(home), *args)
+
+    digest = cli("--format", "markdown", "中文")
+    expect(digest.count(r"\!\[diagram\]\(demo\) \[link\]\(demo\) \<b\> \`\`code\`\`") == 2
+           and r"demo \# file\.md" in digest and r"/demo/\[test\]" in digest, "escaped Markdown")
+    plain = cli("--format", "text", "中文")
+    expect("中文" in plain and "demo # file.md" in plain and
+           all(c.isprintable() or c == "\n" for c in plain), "terminal controls")
+    raw, = json.loads(cli("--json", "中文"))["results"]
+    expect(raw["title"] == raw["matches"][1]["snippet"] == payload and raw["path"] == name, "raw JSON")
+    for width, expected in (("8", "complete"), ("0", "")):
+        result, = json.loads(cli("--json", "--context-chars", width, "complete"))["results"]
+        expect(result["matches"][0]["snippet"] == expected, "full match or empty snippet")
+
+
+def test_search(home):
+    root = home / "archive"
+    root.mkdir()
+    turns = [{"user": "部署 Alpha\n## Notes\n**bold**", "assistant": ["Beta\n**Assistant:**\n结论"]},
+             {"user": "Gamma", "assistant": ["x" * (common.MAX_TURN_CHARS + 1)]},
+             {"user": "Another", "assistant": ["Gamma here"]}]
+    title = 'Demo "quoted"'
+    chat = common.render("cursor-cli", "a", turns, title=title, timestamp="2026-10-01T00:00:00Z",
+                         cwd="/demo/Project", source_file="demo.db")
+    meta, parsed = search.parse_markdown(chat)
+    expect(meta["title"] == title and meta["source_file"] == "demo.db" and parsed[1]["skipped"],
+           "frontmatter or skipped turn lost")
+    expect(parsed[0]["assistant"] == turns[0]["assistant"][0] and parsed[0]["user"] == turns[0]["user"],
+           "only exact markers and first assistant should split sections")
+    (root / "a.md").write_text(chat)
+    for name, source, stamp, message in (
+        ("b", "cursor-app", "2026-10-02T01:59:59.999999999+02:00", "alpha"),
+        ("c", "grok-bot", "2026-10-01T00:00:00", "alpha alpha"),
+        ("d", "claude", "", "other"),
+        ("e", "codex", "invalid", "other"),
+    ):
+        body = common.render(source, name, [{"user": message, "assistant": ["Reply"]}],
+                             timestamp=stamp, title="Plain")
+        (root / (name + ".md")).write_text(body.replace('"Plain"', "Plain"))
+    (root / "notes.md").write_text("# Notes")
+    (root / "bad.md").write_bytes(b"\xff\x00")
+    (root / "broken.md").write_text(chat.split("**Assistant:**")[0])
+    (root / "binary.md").write_bytes(chat.encode() + b"\x00")
+    external = home / "external"
+    external.mkdir()
+    (external / "extra.md").write_text(chat)
+    (root / "linked").symlink_to(external, target_is_directory=True)
+    (root / "loop").symlink_to(root, target_is_directory=True)
+    (root / "outside.md").symlink_to(external / "extra.md")
+    (root / "inside.md").symlink_to(root / "a.md")
+    (home / "alias").symlink_to(root, target_is_directory=True)
+
+    def snapshot():
+        return {p: (p.lstat().st_mtime_ns, p.read_bytes() if not p.is_symlink() and p.is_file() else None)
+                for p in home.rglob("*")}
+
+    def cli(*args):
+        return invoke_search(home, "--dest", "~/archive", *args)
+
+    def report(*args):
+        return json.loads(cli("--json", *args))
+
+    def ids(*args):
+        return "".join(r["session_id"] for r in report(*args)["results"])
+
+    before = snapshot()
+    stats = report("--stats")["stats"]
+    expect(stats["matched_sessions"] == 5 and stats["total_turns"] == 7 and stats["skipped_turns"] == 1,
+           "archive totals including skipped turns")
+    expect(stats["warnings"]["symlinks"] == 4 and stats["skipped_files"] == 4, "unsafe or malformed files")
+    expect(stats["date_range"]["latest"].startswith("2026-10-02") and stats["by_cwd"] == {"/demo/Project": 1},
+           "archive date range and projects")
+    expect(ids() == "bacde" and ids("alpha", "--limit", "0") == "bca", "sort by date, hits and id")
+    limited = report("alpha", "--limit", "1")
+    expect(limited["results"][0]["title"] == "Plain" and limited["stats"]["matched_sessions"] == 3
+           and limited["stats"]["returned_sessions"] == 1, "limit must not shrink summary")
+    expect(ids("alpha", "gamma") == "a" and ids("alpha", "quoted", "--role", "user") == ""
+           and ids("alpha", "another") == "a" and not ids("alpha", "plain", "gamma"),
+           "session-wide AND")
+    expect(ids("Alpha", "--case-sensitive") == "a" and ids("a.ph.") == "" and ids("--regex", "a.ph.") == "bca",
+           "case, literal and regex modes")
+    expect(ids("--source", "claude,") == "d", "trailing source separator")
+    expect(ids("--source", "CURSOR") == "ba" and ids("--source", "cursor-cli") == "a",
+           "cursor alias and exact name")
+    expect(ids("--source", "grok,claude", "--source", "codex") == "cde", "repeatable source aliases")
+    expect(ids("--since", "2026-10-01", "--until", "2026-10-01") == "bac", "whole day and undated")
+    expect(ids("--since", "2026-10-01T00:00:00.1Z") == "b" and
+           ids("--until", "2026-10-01T02:00:00+02:00") == "ac" and
+           ids("--until", "2026-10-01T00:00:00") == "ac", "Z, offset and naive inclusive bounds")
+    expect(ids("--cwd", "missing", "--cwd", "PROJ") == "a", "cwd should match any substring")
+    expect(ids("quoted", "--role", "all") == "a" and not ids("quoted", "--role", "user"), "title scope")
+    expect(ids("部署", "--role", "user") == "a" and not ids("部署", "--role", "assistant"), "Unicode user")
+    hit = report("结论", "--role", "assistant", "--context-chars", "4")["results"][0]["matches"][0]
+    expect(hit["turn"] == 1 and "结论" in hit["snippet"] and len(hit["snippet"]) <= 4, "snippet window")
+    filtered = report("--stats", "--source", "cursor", "--since", "2026-10-01", "--cwd", "demo", "Beta")
+    expect(filtered["stats"]["by_source"] == {"cursor-cli": 1} and filtered["stats"]["matched_turns"] == 1
+           and filtered["stats"]["total_turns"] == 3 and not filtered["results"], "filtered stats")
+    expect("Turn 1 [user]: 部署" in cli("--format", "text", "部署") and "Sources:" in cli("--stats"), "text")
+    digest = cli("--format", "markdown", "beta")
+    expect(digest.startswith("# Chat Export Digest") and "## " + title in digest and
+           "> Turn 1 [assistant]: Beta" in digest, "Markdown digest")
+    expect("No matching sessions" in cli("nothing") and not report("nothing")["results"], "empty search")
+    for args in (("--regex", "["), ("--since", "2026-02-30"), ("--until", "bad"),
+                 ("--since", "2026-10-02", "--until", "2026-10-01"), ("--limit", "-1"),
+                 ("--context-chars", "-1"), ("--root", "missing"), ("--root", "archive/a.md"),
+                 ("--root", "alias"), ("--source", ""), ("--source", ","), ("--source", " , "),
+                 ("--json", "--format", "markdown"), ("--format", "text", "--json")):
+        invoke_search(home, "--root", str(root), *args, code=2)
+    expect(snapshot() == before, "search changed archive, symlink targets or temporary home")
+
+
 def main():
     for test in (test_redaction, test_claude, test_codex_rollout_keeps_final_answer, test_codex_thread_history,
-                 test_cursor_app, test_grok, test_export_all):
+                 test_cursor_app, test_grok, test_export_all, test_search_roundtrip, test_search,
+                 test_search_turns, test_search_dates, test_search_entries, test_search_output):
         with tempfile.TemporaryDirectory() as tmp:
-            test(Path(tmp))
+            test(Path(tmp).resolve())
     print("CHAT_EXPORT_TEST_OK")
 
 
