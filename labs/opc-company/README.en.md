@@ -79,6 +79,18 @@ python3 tests/run.py
 
 All fixture paths above are relative to `labs/opc-company`. If an agent runs from the repository root, either `cd labs/opc-company` first or prefix the paths accordingly.
 
+## Input errors and JSON output
+
+All five commands accept `--json` after the subcommand name or at the end of the arguments, as in `python3 scripts/opc.py status examples/synthetic-company --json`. stdout contains one JSON object with `command`, `ok`, `exit_code`, and the usual stdout lines in `messages`. stderr stays empty. On success, `status` also includes the `status` object and `verify` includes `scope` (default `declarations_only`).
+
+After `--`, `--json` is a positional argument. With JSON output enabled, missing arguments and unknown options exit `2` with `error` set to `usage_error`. `--help` still prints help text. Plain output escapes characters the output encoding cannot represent.
+
+Input errors exit `1`. Each JSON file is limited to 16 MiB. Strict verification hashes artifacts in chunks. Common reasons include `not_found`, `not_a_file`, `unreadable_json:<ExceptionName>`, and `not_an_object`.
+
+- `lint` prints `OPC_LINT_ERROR <path>:<reason>`. Explicit files must contain objects. Recursive scans require task objects under directories named `tasks` at or below the scan root. Other non-task JSON counts toward the file total. Unreadable or malformed JSON always triggers an error. Unreadable directories trigger `unreadable_directory`.
+- `status` prints `OPC_STATUS_ERROR <path>:<reason>`. If the company or its `tasks/` directory is missing or is a file, the error uses the company path with `company_not_found` or `tasks_dir_not_found`. Tasks without a string `id` trigger `missing_id`. Active tasks retain finite numeric owners and use `null` for missing owners. Non-finite numbers, arrays, objects and incompatible owner types trigger `invalid_owner`. An empty `tasks/` directory still exits `0` with zero tasks.
+- `verify`, `failover`, and `continuation` identify the input by argument name, as in `OPC_VERIFY_REJECT receipt_unreadable_json:JSONDecodeError`, `OPC_FAILOVER_REJECT before_not_found`, and `OPC_CONTINUATION_REJECT after_not_an_object`.
+
 ## Verification strength
 
 Plain `verify --task ... --receipt ...` checks **declarations only** and preserves `OPC_VERIFY_PASS` on stdout; stderr reports `OPC_VERIFY_SCOPE declarations_only`. It does not prove artifacts exist, match a digest, or belong to the asserted downstream handoff. Do not treat that token alone as proof of completed work.
