@@ -97,6 +97,21 @@ With `--status` or `--owner`, the header shows the matching and total counts (fo
 
 The third command prints the full brief and exits `1` because `--fail-on-attention` is enabled and attention is needed. Input errors begin with `OPC_BRIEF_ERROR`.
 
+## Multi-company portfolio
+
+`portfolio` reads one or more company directories without changing them. All companies, tasks and times below are synthetic. The second command assumes a second synthetic company directory named `synthetic-studio`.
+
+```bash
+python3 scripts/opc.py portfolio examples/synthetic-company --now 2026-01-02T09:00:00Z
+python3 scripts/opc.py portfolio examples/synthetic-company synthetic-studio --stale-hours 48 --top 5 --json --fail-on-attention
+```
+
+All companies use one reference time and the attention rules from `brief`, with a default stale threshold of 24 hours. Companies rank by attention count, then stale count (both descending), then organization ID ascending. Blockers with more reasons come first, then older tasks, with unknown ages last within each group. `--top` defaults to 10 and accepts `0` for all blockers. Each company retains its full attention list. Workers and owners with active tasks in multiple companies are marked as shared.
+
+Markdown is the default. Use `--format text` for plain text or `--json` for the structured `portfolio` object. Blockers and workload lists show both organization ID and input path to distinguish companies with the same ID. Missing workers and blank owners appear as `(unassigned)` in reports and `null` in JSON. They are never marked as shared and remain separate from anyone named `unassigned`.
+
+Like `brief`, `portfolio` follows symlinks to company directories and task files. Each input path must point to a company directory containing `tasks/`. Paths that resolve to the same directory count once. The report uses the first path and records subsequent aliases in `duplicate_inputs` in input order. Invalid input in any company stops the report with `OPC_PORTFOLIO_ERROR` and exit code `1`. With `--fail-on-attention`, any attention item causes exit code `1` after the full report prints.
+
 ## Delivery review
 
 `review` scans the company's `tasks/*.json` and `receipts/*.json` read-only. All tasks and dates below are synthetic.
@@ -119,7 +134,7 @@ The first command prints Markdown. Across two tasks, one receipt claims completi
 
 ## Input errors and JSON output
 
-All seven commands accept `--json` after the subcommand name or at the end of the arguments, as in `python3 scripts/opc.py status examples/synthetic-company --json`. stdout contains one JSON object with `command`, `ok`, `exit_code`, and the usual stdout lines in `messages`. stderr stays empty. On success, `status` also includes the `status` object and `verify` includes `scope` (default `declarations_only`).
+All eight commands accept `--json` after the subcommand name or at the end of the arguments, as in `python3 scripts/opc.py status examples/synthetic-company --json`. stdout contains one JSON object with `command`, `ok`, `exit_code`, and the usual stdout lines in `messages`. stderr stays empty. On success, `status` also includes the `status` object and `verify` includes `scope` (default `declarations_only`).
 
 After `--`, `--json` is a positional argument. With JSON output enabled, missing arguments and unknown options exit `2` with `error` set to `usage_error`. `--help` still prints help text. Plain output escapes characters the output encoding cannot represent.
 

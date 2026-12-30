@@ -46,9 +46,11 @@ def emit(args, code, messages, **details):
 
 
 def reject(args, errors):
-    if args.cmd == "review":
+    if args.cmd == "portfolio" and not args.json:
+        errors = [portfolio_error(error) for error in errors]
+    elif args.cmd in ("review", "portfolio"):
         errors = [review_line(error) for error in errors]
-    suffix = "ERROR" if args.cmd in ("lint", "status", "brief", "review") else "REJECT"
+    suffix = "ERROR" if args.cmd in ("lint", "status", "brief", "review", "portfolio") else "REJECT"
     prefix = f"OPC_{args.cmd.upper()}_{suffix}"
     return emit(args, 1, [f"{prefix} {error}" for error in errors])
 
@@ -98,7 +100,7 @@ def cmd_lint(args):
     return emit(args, 0, [f"OPC_LINT_OK files={len(files)}"])
 
 
-def company_tasks(raw):
+def company_directory(raw):
     company = Path(raw)
     directory = company / "tasks"
     try:
@@ -106,6 +108,14 @@ def company_tasks(raw):
             raise InputError(f"{raw}:company_not_found")
         if not directory.is_dir():
             raise InputError(f"{raw}:tasks_dir_not_found")
+    except OSError as exc:
+        raise InputError(f"{directory}:unreadable_json:{type(exc).__name__}") from None
+    return company, directory
+
+
+def company_tasks(raw):
+    company, directory = company_directory(raw)
+    try:
         paths = sorted(p for p in directory.iterdir() if p.name.endswith(".json"))
     except OSError as exc:
         raise InputError(f"{directory}:unreadable_json:{type(exc).__name__}") from None
@@ -655,12 +665,16 @@ def review_line(value):
     return " ".join("".join(c if c.isprintable() else " " for c in value).split())
 
 
+def report_field(value, markdown):
+    value = review_line(str(value))
+    if markdown:
+        return re.sub(r"([\\`*_\[\]<>|~]|^[#-])", r"\\\1", value)
+    return value
+
+
 def render_review(review, markdown):
     def field(value):
-        value = review_line(str(value))
-        if markdown:
-            return re.sub(r"([\\`*_\[\]<>|~]|^[#-])", r"\\\1", value)
-        return value
+        return report_field(value, markdown)
 
     heading = "## " if markdown else ""
     bullet = "- " if markdown else "  "
@@ -695,6 +709,154 @@ def cmd_review(args):
     messages = render_review(review, args.format == "markdown")
     code = 1 if args.fail_on_issues and review["issues"] else 0
     return emit(args, code, messages, review=review)
+
+
+PORTFOLIO_COUNTS = ("task_count", "attention_count", "pending_ack_count", "gated_count",
+                    "unclaimed_active_count", "stale_count")
+
+
+def portfolio_field(value, markdown):
+    value = report_field(value, markdown)
+    return value.replace("&", "&amp;") if markdown else value
+
+
+def portfolio_error(error):
+    # Keep machine-readable error labels intact, including optional exception types.
+    match = re.fullmatch(r"(.*?)(:[a-z_]+(?::[A-Za-z]+)?)", error, re.DOTALL)
+    if match:
+        return portfolio_field(match[1], True) + match[2]
+    return review_line(error)
+
+
+def portfolio_load(groups, key):
+    rows = []
+    for name, group in sorted(groups.items(), key=lambda pair: pair[0] or ""):
+        rows.append({key: name, "companies": sorted(group["companies"].values()),
+                     "shared_across_companies": name is not None and len(group["active_paths"]) > 1,
+                     **group["counts"]})
+    return rows
+
+
+def build_portfolio(args):
+    if args.top < 0:
+        raise InputError("invalid_top")
+    # Use one clock reading and the unfiltered brief, including archived workloads.
+    reference = datetime.now(timezone.utc).isoformat() if args.now is None else args.now
+    seen, duplicates, companies, blockers = set(), [], [], []
+    workers, owners = {}, {}
+    for raw in args.companies:
+        directory, _ = company_directory(raw)
+        try:
+            resolved = directory.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise InputError(f"{raw}:cannot_resolve:{type(exc).__name__}") from None
+        if resolved in seen:
+            duplicates.append(raw)
+            continue
+        seen.add(resolved)
+        brief = build_brief(argparse.Namespace(company=raw, now=reference, stale_hours=args.stale_hours,
+                                               status=None, owner=None, include_archived=True))
+        org = brief["organization_id"]
+        company = {key: brief[key] for key in PORTFOLIO_COUNTS}
+        company.update(path=raw, organization_id=org, status_counts=brief["status_counts"],
+                       work_continuing=brief["work_continuing"], attention=[])
+        companies.append(company)
+        for task in brief["tasks"]:
+            worker = task["primary_worker"]
+            owner = task["owner"] if task["owner"].strip() else None
+            reasons = task["attention_reasons"]
+            status = task["status"]
+            for groups, name in ((workers, worker), (owners, owner)):
+                if name not in groups:
+                    groups[name] = dict(companies={}, active_paths=set(),
+                                        counts=dict(total=0, active=0, waiting=0, attention=0))
+                group = groups[name]
+                group["companies"][raw] = f"{org} ({raw})"
+                load = group["counts"]
+                load["total"] += 1
+                load["attention"] += bool(reasons)
+                if status in ("active", "waiting"):
+                    load[status] += 1
+                if status == "active":
+                    group["active_paths"].add(raw)
+            if reasons:
+                item = dict(company=org, path=raw, id=task["id"], title=task["title"], status=status,
+                            owner=owner, worker=worker, reasons=reasons, age_hours=task["age_hours"],
+                            updated_at=task["updated_at"], next_action=task["next_action"])
+                company["attention"].append(item)
+                blockers.append(item)
+        company["attention"].sort(key=lambda item: -len(item["reasons"]))
+
+    companies.sort(key=lambda c: (-c["attention_count"], -c["stale_count"], c["organization_id"], c["path"]))
+    for rank, company in enumerate(companies, 1):
+        company["rank"] = rank
+
+    def blocker_order(item):
+        # Earlier timestamps mean older tasks, even when rounded ages tie.
+        updated = utc_timestamp(item["updated_at"])
+        return (-len(item["reasons"]), updated is None, updated, item["company"], item["id"], item["path"])
+
+    blockers.sort(key=blocker_order)
+    totals = {key: sum(c[key] for c in companies) for key in PORTFOLIO_COUNTS}
+    counts = {status: sum(c["status_counts"][status] for c in companies) for status in STATUS_ORDER}
+    return dict(as_of=brief["as_of"], stale_hours=args.stale_hours, top=args.top,
+                company_count=len(companies), companies=companies, duplicate_inputs=duplicates,
+                status_counts=counts, work_continuing=counts["active"] > 0, **totals,
+                top_blockers=blockers[:args.top or None], workers=portfolio_load(workers, "worker"),
+                owners=portfolio_load(owners, "owner"))
+
+
+def render_portfolio(report, markdown):
+    def field(value):
+        return portfolio_field(value if value is not None else "(unassigned)", markdown)
+
+    def summary(row):
+        counts = ", ".join(f"{k}: {v}" for k, v in row["status_counts"].items())
+        continuing = "yes" if row["work_continuing"] else "no"
+        return (f"Tasks: {row['task_count']} | Attention: {row['attention_count']} | "
+                f"Stale: {row['stale_count']} | Pending ACKs: {row['pending_ack_count']} | "
+                f"Gated: {row['gated_count']} | Unclaimed active: {row['unclaimed_active_count']} | "
+                f"Work continuing: {continuing} | {counts}")
+
+    def blocker(item):
+        age = "unknown" if item["age_hours"] is None else f"{item['age_hours']}h"
+        return (f"{field(item['id'])} | {field(item['title'] or '-')} | {item['status']} | "
+                f"Owner: {field(item['owner'])} | Worker: {field(item['worker'])} | "
+                f"{', '.join(item['reasons'])} | Age: {age} | Next: {field(item['next_action'] or '-')}")
+
+    heading = "## " if markdown else ""
+    bullet = "- " if markdown else "  "
+    lines = [("# " if markdown else "") + "OPC Portfolio",
+             f"As of {report['as_of']} | Companies: {report['company_count']}", summary(report)]
+    if report["duplicate_inputs"]:
+        lines.append("Duplicate inputs: " + ", ".join(map(field, report["duplicate_inputs"])))
+    lines.extend(["", heading + "Top blockers"])
+    for item in report["top_blockers"]:
+        lines.append(f"{bullet}{field(item['company'])} ({field(item['path'])}) | {blocker(item)}")
+    if not report["top_blockers"]:
+        lines.append(bullet + "(none)")
+    lines.extend(["", heading + "Companies by attention"])
+    for company in report["companies"]:
+        lines.append(f"{bullet}{company['rank']}. {field(company['organization_id'])} "
+                     f"({field(company['path'])}) | {summary(company)}")
+        lines.extend("  " + bullet + blocker(item) for item in company["attention"])
+    for key in ("worker", "owner"):
+        lines.extend(["", heading + key.title() + " load"])
+        for row in report[key + "s"]:
+            shared = " | shared across companies" if row["shared_across_companies"] else ""
+            lines.append(f"{bullet}{field(row[key])} | {', '.join(map(field, row['companies']))} | "
+                         f"Total: {row['total']} | Active: {row['active']} | Waiting: {row['waiting']} | "
+                         f"Attention: {row['attention']}{shared}")
+        if not report[key + "s"]:
+            lines.append(bullet + "(none)")
+    return lines
+
+
+def cmd_portfolio(args):
+    portfolio = build_portfolio(args)
+    messages = render_portfolio(portfolio, args.format == "markdown")
+    code = 1 if args.fail_on_attention and portfolio["attention_count"] else 0
+    return emit(args, code, messages, portfolio=portfolio)
 
 
 def cmd_failover(args):
@@ -771,8 +933,36 @@ def parse_args():
     p.add_argument("--format", choices=("markdown", "text"), default="markdown")
     p.add_argument("--fail-on-issues", action="store_true", help="exit 1 on receipt issues")
     p.set_defaults(fn=cmd_review)
+    p = sp.add_parser("portfolio", description="Rank companies and summarize blockers and workloads.")
+    argv = sys.argv[1:]
+    # Python 3.9 intermixed parsing can drop a leading -- on its second pass.
+    end = argv.index("--") if "--" in argv else len(argv)
+    literal = argv[end + 1:]
+    p.add_argument("companies", metavar="company_dir", nargs="*" if literal else "+")
+    p.add_argument("--format", choices=("markdown", "text"), default="markdown")
+    p.add_argument("--now", metavar="ISO", help="shared reference time (default current UTC)")
+    p.add_argument("--stale-hours", type=float, default=24.0, metavar="H")
+    p.add_argument("--top", type=int, default=10, metavar="N", help="blockers to show (default 10, 0 for all)")
+    p.add_argument("--fail-on-attention", action="store_true")
+    p.set_defaults(fn=cmd_portfolio)
     for parser in sp.choices.values():
         parser.add_argument("--json", action="store_true", help="print one JSON result on stdout")
+    if argv[:1] == ["portfolio"] or argv[:2] == ["--json", "portfolio"]:
+        leading_json = argv[0] == "--json"
+        options = argv[(2 if leading_json else 1):end]
+        # argparse treats -inf and negative exponents such as -1e2 as options.
+        for i in range(len(options) - 2, -1, -1):
+            if options[i] == "--stale-hours" and options[i + 1].startswith("-"):
+                try:
+                    float(options[i + 1])
+                except ValueError:
+                    continue
+                options[i:i + 2] = ["--stale-hours=" + options[i + 1]]
+        args = p.parse_intermixed_args(options)
+        args.cmd = "portfolio"
+        args.json = leading_json or args.json
+        args.companies.extend(literal)
+        return args
     return ap.parse_args()
 
 

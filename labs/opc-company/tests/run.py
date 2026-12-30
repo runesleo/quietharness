@@ -11,7 +11,7 @@ def run(args, expected):
 for p in ROOT.rglob("*.json"): json.loads(p.read_text())
 
 
-def check(args, code, stdout, *, scope=None, status=None, json_first=False):
+def check(args, code, stdout, *, scope=None, status=None, json_first=False, json_message=None):
     plain = subprocess.run([sys.executable, OPC, *args], capture_output=True)
     stderr = b"OPC_VERIFY_SCOPE declarations_only\n" if scope == "declarations_only" else b""
     assert (plain.returncode, plain.stdout, plain.stderr) == (code, (stdout + "\n").encode(), stderr), plain
@@ -19,7 +19,7 @@ def check(args, code, stdout, *, scope=None, status=None, json_first=False):
     result = subprocess.run([sys.executable, OPC, *flags], capture_output=True)
     assert result.returncode == code and result.stderr == b"", result
     assert len(result.stdout.splitlines()) == 1, result
-    expected = dict(command=args[0], ok=code == 0, exit_code=code, messages=stdout.splitlines())
+    expected = dict(command=args[0], ok=code == 0, exit_code=code, messages=(json_message or stdout).splitlines())
     if scope:
         expected["scope"] = scope
     if status is not None:
@@ -66,6 +66,11 @@ for args, command in [(["verify", "--json"], "verify"),
                       (["brief", "--json"], "brief"),
                       (["brief", "--json", company, "--unknown"], "brief"),
                       (["brief", company, "--format", "html", "--json"], "brief"),
+                      (["portfolio", company, "--top", "--json", "2"], "portfolio"),
+                      (["portfolio", company, "--now", "--json", "2026-01-01T00:00Z"], "portfolio"),
+                      (["portfolio", "--json"], "portfolio"),
+                      (["portfolio", company, "--format", "html", "--json"], "portfolio"),
+                      (["portfolio", "--json", company, "--top", "many"], "portfolio"),
                       (["review", "--json"], "review"),
                       (["review", company, "--format", "html", "--json"], "review"),
                       (["--json"], None)]:
@@ -655,5 +660,179 @@ with tempfile.TemporaryDirectory() as tmp:
     assert markdown.count(escaped) == 2 and worker not in markdown and output.count(worker) == 2
     assert r"\# \[demo\]" in markdown and "# [demo]" in output
     assert r"\#\[bad\].json | orphan_receipt | task_id=\<unknown\> | receipt_id=x\_y" in markdown
+
+
+# Portfolio companies, tasks and timestamps are synthetic.
+def check_portfolio(*args, code=0, timestamp=now):
+    flags = ["portfolio", *args, "--now", timestamp]
+    output = run(flags, code)
+    result = subprocess.run([sys.executable, OPC, *flags, "--json"], capture_output=True)
+    assert result.returncode == code and not result.stderr and len(result.stdout.splitlines()) == 1, result
+    envelope = json.loads(result.stdout)
+    report = envelope.pop("portfolio")
+    assert envelope == dict(command="portfolio", ok=code == 0, exit_code=code, messages=output.splitlines())
+    return report, output
+
+
+def snapshot(root):
+    def entry(path):
+        digest = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+        return path.lstat().st_mtime_ns, digest
+    return {path.relative_to(root): entry(path) for path in [root, *root.rglob("*")]}
+
+
+with tempfile.TemporaryDirectory(prefix="opc-synthetic-portfolio-") as tmp:
+    root = Path(tmp)
+    a, b, c, empty = (root / name for name in ("first", "beta", "gamma", "empty"))
+    for directory in (a, b, c, empty):
+        (directory / "tasks").mkdir(parents=True)
+    (a / "organization.json").write_text(json.dumps(dict(organization_id="alpha")))
+    title = "# [demo] | `draft`\n*next*\x1b[31m"
+
+    def add_task(directory, name, status="active", **values):
+        task = dict(id=name, status=status, owner="team", primary_worker="shared", claimed_by="agent",
+                    updated_at="2026-01-01T09:00:00Z")
+        task.update(values)
+        path = directory / "tasks" / (name + ".json")
+        path.write_text(json.dumps(task))
+        return path
+
+    add_task(a, "urgent", title=title, decision_gate={"kind": "demo"}, hard_gates_pending=["demo"],
+             downstream_requires_ack=True, claimed_by=None, next_action="pick | one")
+    add_task(a, "unknown", "waiting", updated_at="bad", primary_worker=None)
+    add_task(a, "old", "archived", claimed_by=None, updated_at=None, downstream_requires_ack=True)
+    add_task(b, "urgent", updated_at="2025-12-31T09:00:00Z")
+    add_task(b, "older", "waiting", updated_at="2025-12-31T08:59:00Z", primary_worker="solo")
+    add_task(c, "z", "monitoring", downstream_requires_ack=True, primary_worker="solo")
+    add_task(c, "a", "parked", downstream_requires_ack=True, primary_worker="solo")
+    before = snapshot(root)
+    inputs = [c, a, b, str(a) + "/.", b, empty]
+    report, markdown = check_portfolio(*inputs)
+    assert markdown.startswith("# OPC Portfolio\n") and "shared across companies" in markdown
+    assert report["company_count"] == 4 and report["duplicate_inputs"] == [str(a) + "/.", str(b)]
+    assert report["task_count"] == 7 and report["work_continuing"] and report["as_of"] == now
+    assert report["status_counts"] == dict(active=2, waiting=2, monitoring=1, parked=1, archived=1)
+    assert report["pending_ack_count"] == 3 and report["attention_count"] == 6 and report["stale_count"] == 2
+    assert report["gated_count"] == report["unclaimed_active_count"] == 1
+    assert [(row["rank"], row["organization_id"]) for row in report["companies"]] == [
+        (1, "beta"), (2, "alpha"), (3, "gamma"), (4, "empty")]
+    for row in report["companies"]:
+        reference, _ = check_brief(row["path"])
+        for key in ("task_count", "status_counts", "attention_count", "pending_ack_count", "gated_count",
+                    "unclaimed_active_count", "stale_count", "work_continuing"):
+            assert row[key] == reference[key]
+        assert [(t["id"], t["reasons"]) for t in row["attention"]] == [
+            (t["id"], t["reasons"]) for t in reference["attention"]]
+    blockers = report["top_blockers"]
+    assert [(t["company"], t["id"]) for t in blockers] == [
+        ("alpha", "urgent"), ("beta", "older"), ("beta", "urgent"),
+        ("gamma", "a"), ("gamma", "z"), ("alpha", "unknown")]
+    assert blockers[0]["title"] == title and blockers[-1]["age_hours"] is None
+    assert blockers[0]["reasons"] == ["decision_gate", "hard_gates_pending", "pending_ack", "unclaimed_active"]
+    assert blockers[0]["next_action"] == "pick | one" and blockers[0]["worker"] == "shared"
+    assert r"\# \[demo\] \| \`draft\` \*next\* \[31m" in markdown and r"pick \| one" in markdown
+    plain, output = check_portfolio(*inputs, "--format", "text")
+    assert plain == report and output.startswith("OPC Portfolio\n") and "# [demo] | `draft` *next* [31m" in output
+    assert "\x1b" not in output + markdown
+    workers = {w["worker"]: w for w in report["workers"]}
+    assert workers["shared"] == dict(worker="shared", companies=[f"alpha ({a})", f"beta ({b})"], total=3, active=2,
+                                     waiting=0, attention=2, shared_across_companies=True)
+    assert not workers["solo"]["shared_across_companies"] and workers["solo"]["waiting"] == 1
+    assert workers[None]["attention"] == 1 and report["owners"][0]["shared_across_companies"]
+    assert check_portfolio(*inputs, "--fail-on-attention", code=1) == (report, markdown)
+    assert not check_portfolio(empty, "--fail-on-attention")[0]["work_continuing"]
+    limited, _ = check_portfolio(*inputs, "--top", "2")
+    assert limited["top_blockers"] == blockers[:2] and limited["companies"] == report["companies"]
+    for flags in (["--json", "portfolio", a, b], ["portfolio", a, "--json", b], ["portfolio", "--json", a, b]):
+        assert json.loads(run(flags, 0))["portfolio"]["company_count"] == 2
+    assert check_portfolio(a, "--stale-hours", "23.9")[0]["stale_count"] == 1
+    assert check_portfolio(b, "--fail-on-attention", timestamp="2026-01-01T08:59:00Z")[0]["attention_count"] == 0
+    assert snapshot(root) == before
+
+    mixed, _ = check_portfolio(a, "--top", "1", b)
+    assert mixed["company_count"] == 2 and len(mixed["top_blockers"]) == 1
+    aliases = [os.path.relpath(a), str(a) + "/"]
+    assert check_portfolio(a, *aliases)[0]["duplicate_inputs"] == aliases
+    assert run(["portfolio", "--", "--json"], 1) == "OPC_PORTFOLIO_ERROR \\--json:company_not_found\n"
+    literal = json.loads(run(["portfolio", "--json", a, "--", "--top"], 1))
+    assert literal["messages"] == ["OPC_PORTFOLIO_ERROR --top:company_not_found"]
+
+    twins = [root / "east", root / "west"]
+    for twin in twins:
+        (twin / "tasks").mkdir(parents=True)
+        (twin / "organization.json").write_text(json.dumps(dict(organization_id="same")))
+        add_task(twin, "missing", primary_worker=None, owner=" ", claimed_by=None, title="&#x202E;")
+        add_task(twin, "named", primary_worker="unassigned", claimed_by=None)
+    combined, md = check_portfolio(*twins)
+    assert "&#x202E;" not in md and "&amp;#x202E;" in md
+    assert {item["worker"] for item in combined["top_blockers"]} == {None, "unassigned"}
+    assert {item["path"] for item in combined["top_blockers"]} == set(map(str, twins))
+    labels = [f"same ({twin})" for twin in twins]
+    for key, name in (("worker", "unassigned"), ("owner", "team")):
+        loads = {row[key]: row for row in combined[key + "s"]}
+        assert loads[None]["active"] == 2 and not loads[None]["shared_across_companies"]
+        assert loads[name]["active"] == 2 and loads[name]["shared_across_companies"]
+        assert loads[name]["companies"] == labels
+    for output in (md, check_portfolio(*twins, "--format", "text")[1]):
+        assert "(unassigned)" in output and "unassigned |" in output
+        for label in labels:
+            assert label in output.split("Companies by attention")[0].replace(r"\_", "_")
+        assert ", ".join(labels) in output.split("Worker load")[1].replace(r"\_", "_")
+
+    add_task(a, "tie", "waiting", downstream_requires_ack=True)
+    for i in range(6):
+        add_task(c, "extra-" + str(i), "waiting", downstream_requires_ack=True)
+    assert len(check_portfolio(a, b, c)[0]["top_blockers"]) == 10
+    all_items = check_portfolio(a, b, c, "--top", "0")[0]["top_blockers"]
+    assert len(all_items) == 13 and all_items[3]["company"] == "alpha" and all_items[4]["company"] == "gamma"
+    for flag, value, reason in [("--now", "bad", "invalid_now"), ("--top", "-1", "invalid_top")] + [
+            ("--stale-hours", v, "invalid_stale_hours") for v in ("-1", "-1e2", "nan", "inf", "-inf")]:
+        check(["portfolio", a, flag, value], 1, "OPC_PORTFOLIO_ERROR " + reason)
+
+    def check_path_error(inputs, path, reason):
+        prefix = "OPC_PORTFOLIO_ERROR "
+        escaped = str(path).replace("_", r"\_")
+        check(["portfolio", *inputs], 1, f"{prefix}{escaped}:{reason}",
+              json_message=f"{prefix}{path}:{reason}")
+
+    invalid = root / "missing" / ".." / a.name
+    for inputs in ([a, invalid], [invalid, a]):
+        check_path_error(inputs, invalid, "company_not_found")
+    link = "[demo](https://example.org)\x1b&#x202E;"
+    check(["portfolio", link], 1,
+          r"OPC_PORTFOLIO_ERROR \[demo\](https://example.org) &amp;#x202E;:company_not_found",
+          json_message="OPC_PORTFOLIO_ERROR [demo](https://example.org) &#x202E;:company_not_found")
+
+    bad = root / "bad"
+    check_path_error([a, bad], bad, "company_not_found")
+    bad.mkdir()
+    check_path_error([a, bad], bad, "tasks_dir_not_found")
+    (bad / "tasks").mkdir()
+    path = add_task(bad, "first", owner=None)
+    check_path_error([a, bad], path, "invalid_owner")
+    path.write_text("{")
+    check_path_error([a, bad], path, "unreadable_json:JSONDecodeError")
+    add_task(bad, "first")
+    duplicate = path.with_name("second.json")
+    duplicate.write_bytes(path.read_bytes())
+    check_path_error([a, bad], duplicate, "duplicate_id")
+    duplicate.unlink()
+    target = bad / "source"
+    path.rename(target)
+    alias = root / "alias"
+    try:
+        alias.symlink_to(bad, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pass
+    else:
+        path.symlink_to(target)
+        before = snapshot(root)
+        linked, _ = check_portfolio(bad, alias)
+        assert linked["duplicate_inputs"] == [str(alias)] and linked["task_count"] == 1
+        assert check_brief(bad)[0]["task_count"] == 1 and snapshot(root) == before
+        target.unlink()
+        check_path_error([a, bad], path, "not_found")
+        target.symlink_to(path)
+        check_path_error([a, bad], path, "unreadable_json:OSError")
 
 print("OPC_TEST_OK")

@@ -97,6 +97,21 @@ python3 scripts/opc.py brief examples/synthetic-company --json --fail-on-attenti
 
 第三条命令会输出完整简报并返回 `1`，因为启用了 `--fail-on-attention` 且有待关注事项。输入错误以 `OPC_BRIEF_ERROR` 开头。
 
+## 多公司组合汇总 portfolio
+
+`portfolio` 只读汇总一个或多个公司目录。以下公司、任务和时间均为合成示例，第二条命令假设另有一个合成公司目录 `synthetic-studio`。
+
+```bash
+python3 scripts/opc.py portfolio examples/synthetic-company --now 2026-01-02T09:00:00Z
+python3 scripts/opc.py portfolio examples/synthetic-company synthetic-studio --stale-hours 48 --top 5 --json --fail-on-attention
+```
+
+各公司共用同一时刻和 `brief` 的待关注规则，默认超过 24 小时算过期。按待关注数、过期数降序，再按组织 ID 升序排名。跨公司阻塞项先看原因数，再看任务年龄，未知年龄排在同组末尾。`--top` 默认列出前 10 项，设为 `0` 显示全部，不影响各公司的完整待关注列表。Worker 和 Owner 在多家公司有活跃任务时会标记为共享。
+
+默认输出 Markdown，`--format text` 输出纯文本，`--json` 返回结构化的 `portfolio` 对象。阻塞项和工作量列表同时显示组织 ID 和输入路径，便于区分 ID 相同的公司。未指定的 Worker 和空白的 Owner 显示为 `(unassigned)`，在 JSON 中为 `null`，不标记为共享，也不与名为 `unassigned` 的人员合并。
+
+与 `brief` 一样，`portfolio` 会跟随公司目录和任务文件的符号链接。每个输入路径都要指向含 `tasks/` 的公司目录。解析后指向同一目录的路径只统计一次，报告保留首次输入的路径，后续别名按输入顺序记入 `duplicate_inputs`。任一公司输入无效时整次汇总失败，返回 `1` 并提示 `OPC_PORTFOLIO_ERROR`。加 `--fail-on-attention` 后，有待关注项时输出完整报告并返回 `1`。
+
 ## 交付复盘 review
 
 `review` 只读扫描公司的 `tasks/*.json` 和 `receipts/*.json`。以下任务和日期均为合成示例。
@@ -119,7 +134,7 @@ python3 scripts/opc.py review examples/synthetic-company --receipts examples/syn
 
 ## 输入错误与 JSON 输出
 
-七个子命令都支持 `--json`，可放在子命令名之后或参数末尾，例如 `python3 scripts/opc.py status examples/synthetic-company --json`。stdout 只输出一个 JSON 对象，包含 `command`、`ok`、`exit_code` 和按行保存原 stdout 的 `messages`，stderr 为空。成功时，`status` 另附 `status` 对象，`verify` 另附 `scope`（默认 `declarations_only`）。
+八个子命令都支持 `--json`，可放在子命令名之后或参数末尾，例如 `python3 scripts/opc.py status examples/synthetic-company --json`。stdout 只输出一个 JSON 对象，包含 `command`、`ok`、`exit_code` 和按行保存原 stdout 的 `messages`，stderr 为空。成功时，`status` 另附 `status` 对象，`verify` 另附 `scope`（默认 `declarations_only`）。
 
 `--` 之后的 `--json` 作为位置参数处理。启用 `--json` 时，缺少必填参数或使用未知选项会返回 `2`，JSON 中的 `error` 为 `usage_error`。`--help` 仍显示帮助文本。纯文本会转义输出编码无法表示的字符。
 
