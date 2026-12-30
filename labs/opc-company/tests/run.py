@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+import runpy
+from unittest.mock import patch
 from itertools import permutations
 from pathlib import Path
 import hashlib, json, os, shutil, subprocess, sys, tempfile
@@ -834,5 +836,268 @@ with tempfile.TemporaryDirectory(prefix="opc-synthetic-portfolio-") as tmp:
         check_path_error([a, bad], path, "not_found")
         target.symlink_to(path)
         check_path_error([a, bad], path, "unreadable_json:OSError")
+
+# Synthetic handoff records, labels, credentials and times only.
+with tempfile.TemporaryDirectory(prefix="opc-handoff-") as tmp:
+    root = Path(tmp)
+    company = root / "company"
+    receipts = company / "receipts"
+    tasks = company / "tasks"
+    flags = ["handoff", company, "--now", now]
+    for reason in ("company_not_found", "tasks_dir_not_found"):
+        assert run(flags, 1).startswith("OPC_HANDOFF_ERROR ")
+        assert reason in run(flags + ["--format", "json"], 1)
+        if not company.exists():
+            company.mkdir()
+    tasks.mkdir()
+    receipts.mkdir()
+    assert "Nothing to hand off" in run(flags + ["--fail-on-attention"], 0)
+    for option, value in (("--now", "bad"), ("--recent-hours", "-1"), ("--stale-hours", "-2"),
+                          ("--recent-hours", "inf"), ("--stale-hours", "nan")):
+        result = json.loads(run(["handoff", company, option, value, "--json"], 1))
+        assert not result["ok"] and result["messages"][0].startswith("OPC_HANDOFF_ERROR invalid_")
+    assert json.loads(run(["handoff", "--format=json"], 2))["error"] == "usage_error"
+    run(flags + ["--format", "bad"], 2)
+    run(flags + ["--recent-hours", "bad"], 2)
+    assert "--recent-hours" in run(["handoff", "--help"], 0)
+    invalid = tasks / "invalid.json"
+    for data, reason in (("{", "unreadable_json"), ("[]", "not_an_object"),
+                         ('{"id":"x","owner":[],"status":"waiting"}', "invalid_owner")):
+        invalid.write_text(data)
+        assert reason in run(flags, 1)
+    path = add_task(company, "task-a", next_action="finish", updated_at=now)
+    invalid.write_bytes(path.read_bytes())
+    assert "duplicate_id" in run(flags + ["--owner", "other"], 1)
+    invalid.unlink()
+    (company / "organization.json").write_text('{"organization_id":"demo"}')
+    (company / "roles.json").write_text('[{"role_id":"team","name":"Team A"}]')
+    edge = "2025-12-31T09:00:00Z"
+    add_task(company, "w", "waiting", next_action="wait")
+    add_task(company, "o", updated_at=edge, claimed_by=None, next_action="resume")
+    add_task(company, "z", "waiting", updated_at="bad", decision_gate={"ask": "approve?"},
+             downstream_requires_ack=True, next_action="pick *one*\n# [link](test)")
+    add_task(company, "b", hard_gates_pending=["proof"], owner="other")
+    add_task(company, "m", "monitoring", updated_at="2026-01-03T00:00:00Z")
+    add_task(company, "p", "parked", updated_at="2025-12-31T08:59:59Z")
+    add_task(company, "done", "archived", updated_at=now, downstream_requires_ack=True)
+    for name, task_id, stamp in (("1", "o", edge), ("2", "b", now), ("3", "gone", now),
+                                 ("4", "w", "2026-01-02T09:00:01Z"), ("5", "w", "2025-12-30T09:00:00Z"),
+                                 ("6", "w", "bad")):
+        (receipts / (name + ".json")).write_text(json.dumps(dict(
+            schema_version=1, artifacts=[], owner_writeback=False,
+            receipt_id=name, task_id=task_id, created_at=stamp, worker="tester",
+            outcome="partial", validation=["tests passed"])))
+    (receipts / "bad.json").write_text("{")
+    (receipts / "link.json").symlink_to(receipts / "1.json")
+    flags += ["--from", "Day", "--to", "Night"]
+    before = snapshot(root)
+    markdown = run(flags, 0)
+    assert markdown == run(flags + ["--format", "markdown", "--fail-on-attention"], 1)
+    assert r"pick \*one\* # \[link\]" in markdown and "## Not in flight" in markdown
+    plain = run(flags + ["--format", "text"], 0)
+    assert "##" not in plain and "pick *one* # [link]" in plain and "tests passed" in plain
+    assert "1. b: (no next action) (other / agent)" in plain and "Do not treat" in plain
+    output = run(flags + ["--json"], 0)
+    assert output == run(flags + ["--format", "json"], 0)
+    result = json.loads(output)
+    packet = result.pop("handoff")
+    assert result == dict(command="handoff", ok=True, exit_code=0, messages=markdown.splitlines())
+    assert (packet["organization_id"], packet["generated_at"], packet["from"], packet["to"]) == (
+        "demo", now, "Day", "Night")
+    assert packet["attention_count"] == 3 and packet["redaction_count"] == 0
+    for section, ids in (("open_decisions", ["b", "z"]), ("blocked_waiting", ["w", "z"]),
+                         ("not_in_flight", ["m", "p"]), ("overdue", ["o", "z"]),
+                         ("pending_ack", ["z"]), ("in_progress", ["b", "o", "task-a"]),
+                         ("recent_changes", ["b", "done", "o", "task-a", "w"]),
+                         ("next_actions", ["b", "z", "o", "w", "task-a"])):
+        assert [t["id"] for t in packet[section]] == ids, section
+    assert packet["next_actions"] == [
+        dict(id="b", next_action=None, owner="other", worker="agent"),
+        dict(id="z", next_action="pick *one* # [link](test)", owner="team", worker="agent"),
+        dict(id="o", next_action="resume", owner="team", worker="shared"),
+        dict(id="w", next_action="wait", owner="team", worker="agent"),
+        dict(id="task-a", next_action="finish", owner="team", worker="agent")]
+    assert packet["recent_changes"] == [
+        dict(id=tid, status=status, updated_at=stamp, title=None)
+        for tid, status, stamp in (("b", "active", "2026-01-01T09:00:00Z"), ("done", "archived", now),
+                                   ("o", "active", edge), ("task-a", "active", now),
+                                   ("w", "waiting", "2026-01-01T09:00:00Z"))]
+    assert packet["open_decisions"][1]["decision_gate"] == {"ask": "approve?"}
+    assert packet["overdue"][0]["age_hours"] == 48
+    assert packet["overdue"][0]["attention_reasons"] == ["unclaimed_active", "stale"]
+    assert "invalid_updated_at" in packet["overdue"][1]["attention_reasons"]
+    assert packet["status_counts"] == dict(active=3, waiting=2, monitoring=1, parked=1, archived=1)
+    assert packet["recent_receipts"] == [
+        dict(file=name + ".json", task_id=tid, created_at=stamp, worker="tester",
+             outcome="partial", validation=["tests passed"])
+        for name, tid, stamp in (("1", "o", edge), ("2", "b", now), ("3", "gone", now))]
+    assert packet["receipt_issues"] == [
+        dict(file="3.json", task_id="gone", reason="orphan_task_id"),
+        dict(file="6.json", task_id="w", reason="malformed"),
+        dict(file="bad.json", reason="malformed")]
+    assert packet["owners"] == [
+        dict(owner="other", worker="agent", role_name=None, task_ids=["b"]),
+        dict(owner="team", worker="agent", role_name="Team A", task_ids=["m", "p", "task-a", "w", "z"]),
+        dict(owner="team", worker="shared", role_name="Team A", task_ids=["o"])]
+    filtered = json.loads(run(flags + ["--owner", "other", "--recent-hours", "0", "--json"], 0))["handoff"]
+    assert filtered["task_count"] == 1 and filtered["total_task_count"] == 8
+    assert filtered["recent_changes"] == filtered["receipt_issues"] == []
+    assert [r["task_id"] for r in filtered["recent_receipts"]] == ["b"]
+    assert json.loads(run(flags + ["--stale-hours", "48", "--json"], 0))["handoff"]["overdue"][0]["id"] == "z"
+    assert snapshot(root) == before
+    dest = root / "packet"
+    dest.write_text("old")
+    previous = dest.stat().st_ino
+    assert len(run(flags + ["--out", dest], 0).splitlines()) == 1
+    assert dest.read_text() == markdown and dest.stat().st_ino != previous
+    assert dest.stat().st_mode & 0o777 == 0o600
+    confirmation = json.loads(run(flags + ["--out", dest, "--json"], 0))
+    assert confirmation["out"] == str(dest)
+    assert confirmation["messages"] == ["OPC_HANDOFF_WRITTEN " + str(dest)]
+    assert dest.read_text() == output
+    alias = root / "alias"
+    alias.symlink_to(tasks, target_is_directory=True)
+    link = root / "link"
+    link.symlink_to(dest)
+    before = snapshot(root)
+    for target in (company / "new", alias / "new", path, root, link, root / "missing" / "new"):
+        assert run(flags + ["--out", target], 1).startswith("OPC_HANDOFF_ERROR ")
+    assert snapshot(root) == before
+
+    external = root / "external.json"
+    path.rename(external)
+    path.symlink_to(external)
+    before = snapshot(root)
+    assert "unsafe_output" in run(flags + ["--out", external], 1)
+    assert snapshot(root) == before
+    module = runpy.run_path(str(OPC))
+    write_packet = module["write_handoff"]
+    for mask in (0o077, 0o000, 0o777):
+        previous_mask = os.umask(mask)
+        try:
+            write_packet(company, dest, output)
+        finally:
+            os.umask(previous_mask)
+        assert dest.stat().st_mode & 0o777 == 0o600
+    hard = root / "hard"
+    os.link(external, hard)
+    for target in (hard, os.path.relpath(company) + "/../company/new"):
+        assert "unsafe_output" in run(flags + ["--out", target], 1)
+    assert not (company / "new").exists()
+    assert hard.read_bytes() == path.read_bytes()
+    before = snapshot(root)
+    del before[Path(".")]  # Creating and removing a temp file changes the directory mtime.
+    for operation in ("os.fchmod", "os.replace", "write"):
+        with patch(operation if operation != "write" else "os.fdopen") as mocked:
+            if operation == "write":
+                mocked.return_value.__enter__.return_value.write.side_effect = OSError
+            else:
+                mocked.side_effect = OSError
+            try:
+                write_packet(company, dest, "replacement")
+            except OSError:
+                pass
+            else:
+                raise AssertionError(operation)
+        assert {k: v for k, v in snapshot(root).items() if k != Path(".")} == before
+    swapped = root / "swapped"
+    def swap_target(fd, mode):
+        swapped.symlink_to(dest)
+    with patch("os.fchmod", side_effect=swap_target):
+        try:
+            write_packet(company, swapped, "replacement")
+        except module["InputError"]:
+            pass
+        else:
+            raise AssertionError("target swap ignored")
+    assert swapped.is_symlink()
+    swapped.unlink()
+    assert {k: v for k, v in snapshot(root).items() if k != Path(".")} == before
+
+    for option in ("--recent-hours", "--stale-hours"):
+        for value in ("-inf", "-1e2", "-nan"):
+            assert run(flags + [option, value], 1) == run(flags + [option + "=" + value], 1)
+    unsafe = "password=alpha,beta\n\x1b[31m"
+    for extra in ([], ["--format=json"], ["--format", "json"]):
+        proc = subprocess.run([sys.executable, OPC, *flags, *extra, "--" + unsafe],
+                              capture_output=True, text=True)
+        assert proc.returncode == 2
+        assert all(x not in proc.stdout + proc.stderr for x in ("alpha", "beta", "\x1b", "[31m"))
+        if extra:
+            assert json.loads(proc.stdout)["error"] == "usage_error" and not proc.stderr
+        else:
+            assert not proc.stdout and len(proc.stderr.split("error: ")[-1].splitlines()) == 1
+    for command in ("lint", "status", "verify", "failover", "continuation", "brief", "review", "portfolio"):
+        proc = subprocess.run([sys.executable, OPC, command, "--format", "json", "--unknown"],
+                              capture_output=True)
+        assert proc.returncode == 2 and not proc.stdout and b"usage:" in proc.stderr
+    for extra in ([], ["--json"]):
+        confirmation = run(flags + ["--out", root / unsafe] + extra, 0)
+        assert all(x not in confirmation for x in ("alpha", "beta", "\x1b", "\\u001b"))
+        assert len(confirmation.splitlines()) == 1
+        if extra:
+            data = json.loads(confirmation)
+            assert data["messages"] == ["OPC_HANDOFF_WRITTEN " + data["out"]]
+
+    os.mkfifo(invalid)
+    assert "not_a_file" in run(flags, 1)
+    invalid.unlink()
+    with invalid.open("wb") as stream:
+        stream.truncate(16 * 1024 * 1024 + 1)
+    assert "too_large" in run(flags, 1)
+    invalid.write_bytes(b"\xff")
+    assert "UnicodeDecodeError" in run(flags, 1)
+    for depth in (65, 550, 1500):
+        invalid.write_text('{"decision_gate":' + '{"a":' * depth + '1' + '}' * (depth + 1))
+        assert run(flags, 1) == "OPC_HANDOFF_ERROR nesting_too_deep\n"
+    invalid.unlink()
+
+    complete = dict(schema_version=1, receipt_id="demo", task_id="o", worker="tester",
+                    outcome="completed", artifacts=["artifact"], validation=["passed"],
+                    owner_writeback=True, created_at=now)
+    probe = receipts / "probe.json"
+    for field in complete:
+        probe.write_text(json.dumps({k: v for k, v in complete.items() if k != field}))
+        checked = json.loads(run(flags + ["--json"], 0))["handoff"]
+        assert checked["recent_receipts"] == packet["recent_receipts"]
+        assert checked["receipt_issues"] == packet["receipt_issues"] + [
+            dict(file=probe.name, task_id=None if field == "task_id" else "o", reason="malformed")]
+    for changes, reason in ((dict(schema_version=True), "malformed"), (dict(extra=True), "malformed"),
+                            (dict(artifacts=[1]), "malformed"), (dict(owner_writeback=1), "malformed"),
+                            (dict(task_id="z"), "false_completion"), (dict(validation=[]), "false_completion"),
+                            (dict(owner_writeback=False), "false_completion")):
+        probe.write_text(json.dumps(dict(complete, **changes)))
+        checked = json.loads(run(flags + ["--json"], 0))["handoff"]
+        assert checked["recent_receipts"] == packet["recent_receipts"]
+        assert checked["receipt_issues"][-1]["reason"] == reason
+    probe.write_text(json.dumps(dict(complete, worker="Bearer hidden", validation=["password=hidden"])))
+    ordinary = ["review-release-documentation-draft", "review_release_documentation_draft_2026",
+                "ab12" * 8, "aB0+" * 8]
+    masked_ids = ["sk-synthetic-one", "sk-synthetic-two", "aZ9P3jWi48NHJxbA7Us0nMCQ85zYh1Lp"]
+    for name in ordinary + masked_ids:
+        add_task(company, name, decision_gate={"sk-b": "second", "sk-a": "first",
+                                              "[redacted-key-1]": "literal", "normal": "retain"})
+    checked = json.loads(run(flags + ["--json"], 0))["handoff"]
+    expected = ordinary + ["[redacted]#" + hashlib.sha256(i.encode()).hexdigest()[:10] for i in masked_ids]
+    gates = {item["id"]: item["decision_gate"] for item in checked["open_decisions"] if item["id"] in expected}
+    assert gates == {i: {"[redacted-key-1]": "literal", "[redacted-key-2]": "first",
+                         "[redacted-key-3]": "second", "normal": "retain"} for i in expected}
+    assert checked["recent_receipts"][-1]["validation"] == ["password=[redacted]"]
+
+    secrets = ["sk-demo123", "ghp_demo123", "github_pat_demo", "xoxb-demo", "AKIA1234567890123456",
+               "https://demoUser:demoPass@example.invalid", "/" + "home/Demo Name/privateTail",
+               "/" + "Users/Demo Name/privateTail", "C:" + r"\Users\Demo Name\privateTail"]
+    assignments = [key + "=hidden,beta;gamma&delta" for key in ("password", "passwd", "secret", "token",
+                                                               "api_key", "apikey", "private_key")]
+    add_task(company, "secret-demo", decision_gate={"nested": [{"TOKEN": "hidden value"}],
+             "samples": secrets + assignments}, title="🔑\ud800\n# attack",
+             next_action='authorization: Bearer hidden "password": "hidden space"')
+    for fmt in ("markdown", "text", "json"):
+        masked = run(flags + ["--format", fmt], 0)
+        assert all(secret not in masked for secret in secrets + masked_ids + [
+            "hidden", "space", "\n# attack", "beta", "gamma", "delta", "demoUser", "demoPass",
+            "Demo Name", "privateTail"])
+        assert "redacted" in masked and "path" in masked
+    assert json.loads(masked)["handoff"]["redaction_count"] >= len(secrets) + len(assignments) + 5
 
 print("OPC_TEST_OK")

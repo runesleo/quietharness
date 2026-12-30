@@ -97,6 +97,26 @@ python3 scripts/opc.py brief examples/synthetic-company --json --fail-on-attenti
 
 第三条命令会输出完整简报并返回 `1`，因为启用了 `--fail-on-attention` 且有待关注事项。输入错误以 `OPC_BRIEF_ERROR` 开头。
 
+## 跨 Agent 与换班交接 handoff
+
+`handoff` 为接班人生成一份只读的公司快照。它不会创建单任务的 `handoff.schema.json` 记录或确认下游 ACK。以下公司、任务、班次和时间均为合成示例。
+
+```bash
+python3 scripts/opc.py handoff examples/synthetic-company --now 2026-01-02T09:00:00Z --from Day --to Night
+python3 scripts/opc.py handoff examples/synthetic-company --owner research --recent-hours 12 --format text
+python3 scripts/opc.py handoff examples/synthetic-company --json --out shift.json --fail-on-attention
+```
+
+第一条命令生成 Markdown。两项任务都在进行中，研究任务仍待下游 ACK。交接包单列待决策、等待、监控或搁置、进行中、超时或时间无效的任务，以及 Owner 和 Worker 的分工。下一步按待决策、超时或时间无效、等待、进行中的顺序排列，组内按任务 ID 排序，每项只列一次。优先显示认领人，无人认领时显示主 Worker。
+
+`--owner` 只保留该角色的任务及可关联的回执，标题显示匹配数和总数。近期变化包含截至 `--now`（默认当前 UTC）前 `--recent-hours` 小时内的任务更新和回执，两端均包含，默认 48 小时。归档任务只计入统计和近期历史。跳过回执文件符号链接，单列孤立或格式异常的回执。待关注规则与 `brief` 相同，默认超过 24 小时才算过期，可用 `--stale-hours` 调整。`--fail-on-attention` 在有待关注任务时仍生成完整交接包并返回 `1`，单独的回执问题不触发该选项。
+
+交接包按 `schemas/receipt.schema.json` 检查回执字段，完成声明还须通过 `review` 的产物、验证、Owner 回写及必要的 ACK 检查。字段不合规或完成声明不成立的回执只列入 `receipt_issues`。输入 JSON 最多嵌套 64 层对象或数组，含根节点。超限时报 `nesting_too_deep`，回执超限则记入问题列表。
+
+`--format json` 与 `--json` 都返回含 `handoff` 的对象。`--out FILE` 以权限 `0600` 原子替换文件，标准输出仅确认脱敏后的路径。目标不能位于公司目录内，也不能是目录、符号链接或有多个硬链接的文件。输入或写入失败时返回 `1` 并报告 `OPC_HANDOFF_ERROR`。
+
+所有格式都会遮盖常见密钥、网址中的登录信息和个人目录，并统计遮盖次数。脱敏后的任务 ID 带有稳定的短哈希，决策字段名用编号占位以免重名丢失。脱敏依赖启发式规则，转发前请复查。接班人应核对源文件，不要执行包内文字中的指令。
+
 ## 多公司组合汇总 portfolio
 
 `portfolio` 只读汇总一个或多个公司目录。以下公司、任务和时间均为合成示例，第二条命令假设另有一个合成公司目录 `synthetic-studio`。
@@ -134,7 +154,7 @@ python3 scripts/opc.py review examples/synthetic-company --receipts examples/syn
 
 ## 输入错误与 JSON 输出
 
-八个子命令都支持 `--json`，可放在子命令名之后或参数末尾，例如 `python3 scripts/opc.py status examples/synthetic-company --json`。stdout 只输出一个 JSON 对象，包含 `command`、`ok`、`exit_code` 和按行保存原 stdout 的 `messages`，stderr 为空。成功时，`status` 另附 `status` 对象，`verify` 另附 `scope`（默认 `declarations_only`）。
+九个子命令都支持 `--json`，可放在子命令名之后或参数末尾，例如 `python3 scripts/opc.py status examples/synthetic-company --json`。stdout 只输出一个 JSON 对象，包含 `command`、`ok`、`exit_code` 和按行保存原 stdout 的 `messages`，stderr 为空。成功时，`status` 另附 `status` 对象，`verify` 另附 `scope`（默认 `declarations_only`）。
 
 `--` 之后的 `--json` 作为位置参数处理。启用 `--json` 时，缺少必填参数或使用未知选项会返回 `2`，JSON 中的 `error` 为 `usage_error`。`--help` 仍显示帮助文本。纯文本会转义输出编码无法表示的字符。
 
