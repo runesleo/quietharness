@@ -46,7 +46,9 @@ def emit(args, code, messages, **details):
 
 
 def reject(args, errors):
-    suffix = "ERROR" if args.cmd in ("lint", "status", "brief") else "REJECT"
+    if args.cmd == "review":
+        errors = [review_line(error) for error in errors]
+    suffix = "ERROR" if args.cmd in ("lint", "status", "brief", "review") else "REJECT"
     prefix = f"OPC_{args.cmd.upper()}_{suffix}"
     return emit(args, 1, [f"{prefix} {error}" for error in errors])
 
@@ -244,6 +246,17 @@ def brief_task(task, now, stale_hours):
                 hard_gates_pending=gates, downstream_requires_ack=ack, has_decision_gate=decision)
 
 
+def validated_tasks(paths):
+    seen_ids = set()
+    for path in paths:
+        task = read_json(path, f"{path}:")
+        validate_brief_task(task, path)
+        if task["id"] in seen_ids:
+            raise InputError(f"{path}:duplicate_id")
+        seen_ids.add(task["id"])
+        yield task
+
+
 def build_brief(args):
     if not math.isfinite(args.stale_hours) or args.stale_hours < 0:
         raise InputError("invalid_stale_hours")
@@ -259,14 +272,8 @@ def build_brief(args):
     company, paths = company_tasks(args.company)
     organization_id, roles = brief_metadata(company)
     tasks = []
-    seen_ids = set()
     company_work_continuing = False
-    for path in paths:
-        task = read_json(path, f"{path}:")
-        validate_brief_task(task, path)
-        if task["id"] in seen_ids:
-            raise InputError(f"{path}:duplicate_id")
-        seen_ids.add(task["id"])
+    for task in validated_tasks(paths):
         if task["status"] == "active":
             company_work_continuing = True
         if statuses and task["status"] not in statuses:
@@ -488,9 +495,7 @@ def strict_proof_errors(args, task, receipt):
     return errors
 
 
-def cmd_verify(args):
-    task = read_json(args.task, "task_")
-    receipt = read_json(args.receipt, "receipt_")
+def declaration_errors(task, receipt):
     errors = []
     if receipt.get("task_id") != task.get("id"): errors.append("task_id_mismatch")
     if receipt.get("outcome") == "completed":
@@ -500,6 +505,13 @@ def cmd_verify(args):
         if task.get("downstream_requires_ack"):
             ack=receipt.get("downstream_ack")
             if not isinstance(ack, dict) or ack.get("status") not in ("ADOPTED","REJECTED","DEFERRED","DUPLICATE"): errors.append("missing_semantic_ack")
+    return errors
+
+
+def cmd_verify(args):
+    task = read_json(args.task, "task_")
+    receipt = read_json(args.receipt, "receipt_")
+    errors = declaration_errors(task, receipt)
     if args.strict_proof:
         errors.extend(strict_proof_errors(args,task,receipt))
     if errors:
@@ -508,6 +520,181 @@ def cmd_verify(args):
         scope = "local_artifacts_and_ack" if requires_handoff(args,task,receipt) else "local_artifacts_only"
         return emit(args, 0, ["OPC_VERIFY_PASS scope=" + scope], scope=scope)
     return emit(args, 0, ["OPC_VERIFY_PASS"], scope="declarations_only")
+
+
+def review_timestamp(value):
+    # The shared parser truncates excess precision for brief.
+    if isinstance(value, str) and re.search(r"[.,]\d{7}", value):
+        return None
+    return utc_timestamp(value)
+
+
+def review_bound(value, name):
+    if value is None:
+        return None
+    if re.fullmatch(r"\d{4}-\d\d-\d\d", value):
+        value += "T23:59:59.999999Z" if name == "until" else "T00:00:00Z"
+    parsed = review_timestamp(value)
+    if parsed is None:
+        raise InputError(f"invalid_{name}")
+    return parsed
+
+
+def receipt_paths(company, override, issues):
+    directory = company / "receipts" if override is None else Path(override)
+    try:
+        if directory.is_symlink():
+            if override is not None:
+                raise InputError(f"{directory}:skipped_symlink_dir")
+            issues.append(dict(file=directory.name, reason="skipped_symlink_dir"))
+            return []
+        return sorted(path for path in directory.iterdir() if path.name.endswith(".json"))
+    except FileNotFoundError:
+        if override is None:
+            return []
+        raise InputError(f"{directory}:receipts_dir_not_found") from None
+    except NotADirectoryError:
+        raise InputError(f"{directory}:not_a_directory") from None
+    except OSError as exc:
+        raise InputError(f"{directory}:unreadable_directory:{type(exc).__name__}") from None
+
+
+def nonblank_string(value):
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def build_review(args):
+    since = review_bound(args.since, "since")
+    until = review_bound(args.until, "until")
+    if since and until and since > until:
+        raise InputError("since_after_until")
+    company, paths = company_tasks(args.company)
+    tasks = {task["id"]: task for task in validated_tasks(paths)}
+    outcomes = dict.fromkeys(("completed", "blocked", "negative_result", "partial"), 0)
+    receipt_count = 0
+    delivered, issues = [], []
+    workers, groups = {}, {}
+    completed = set()
+
+    for path in receipt_paths(company, args.receipts, issues):
+        try:
+            if path.is_symlink():
+                issues.append(dict(file=path.name, reason="skipped_symlink"))
+                continue
+            receipt = read_json(path, "")
+        except InputError as exc:
+            issues.append(dict(file=path.name, reason=str(exc)))
+            continue
+        except OSError as exc:
+            issues.append(dict(file=path.name, reason=f"unreadable_json:{type(exc).__name__}"))
+            continue
+
+        task_id = nonblank_string(receipt.get("task_id"))
+        receipt_id = nonblank_string(receipt.get("receipt_id"))
+        source = dict(file=path.name, task_id=task_id, receipt_id=receipt_id)
+        task = tasks.get(task_id)
+        outcome = receipt.get("outcome")
+        created = review_timestamp(receipt.get("created_at"))
+        in_window = created is not None and (not since or created >= since) and (not until or created <= until)
+        visible = in_window or created is None
+
+        # Archive coverage and ID collisions depend on the entire receipt history.
+        errors = []
+        if task and outcome == "completed":
+            errors = declaration_errors(task, receipt)
+            if not errors:
+                completed.add(task_id)
+        if receipt_id:
+            groups.setdefault(receipt_id, []).append((source, visible))
+        if not visible:
+            continue
+
+        if created is None:
+            issues.append(dict(source, reason="invalid_created_at"))
+        else:
+            receipt_count += 1
+        if not task_id:
+            issues.append(dict(source, reason="missing_task_id"))
+        elif not task:
+            issues.append(dict(source, reason="orphan_receipt"))
+        if not receipt_id:
+            issues.append(dict(source, reason="missing_receipt_id"))
+        if not isinstance(outcome, str) or outcome not in outcomes:
+            issues.append(dict(source, reason="invalid_outcome"))
+        elif in_window:
+            outcomes[outcome] += 1
+        if errors:
+            issues.append(dict(source, reason="false_completion", reasons=errors))
+        elif in_window and task and outcome == "completed":
+            worker = nonblank_string(receipt.get("worker"))
+            if worker is None:
+                issues.append(dict(source, reason="invalid_worker"))
+                continue
+            delivered.append(dict(source, title=task.get("title") or "", worker=worker,
+                                  created_at=receipt["created_at"]))
+            workers[worker] = workers.get(worker, 0) + 1
+
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        for index, (source, visible) in enumerate(group):
+            if visible:
+                other = group[1 if index == 0 else 0][0]
+                issues.append(dict(source, reason="duplicate_receipt_id", first_file=other["file"]))
+
+    archived = [dict(task_id=key, title=task.get("title") or "")
+                for key, task in tasks.items() if task["status"] == "archived" and key not in completed]
+    return dict(since=since.isoformat() if since else None, until=until.isoformat() if until else None,
+                task_count=len(tasks), receipt_count=receipt_count, outcome_counts=outcomes,
+                delivered_count=len(delivered), delivered=delivered, worker_counts=workers,
+                issue_count=len(issues), issues=issues, archived_without_receipt_count=len(archived),
+                archived_without_receipt=archived)
+
+
+def review_line(value):
+    return " ".join("".join(c if c.isprintable() else " " for c in value).split())
+
+
+def render_review(review, markdown):
+    def field(value):
+        value = review_line(str(value))
+        if markdown:
+            return re.sub(r"([\\`*_\[\]<>|~]|^[#-])", r"\\\1", value)
+        return value
+
+    heading = "## " if markdown else ""
+    bullet = "- " if markdown else "  "
+    lines = [("# " if markdown else "") + "OPC Delivery Review",
+             f"Period (UTC): {review['since'] or 'start'} through {review['until'] or 'end'}",
+             f"Tasks: {review['task_count']} | Receipts in window: {review['receipt_count']}",
+             ", ".join(f"{key}: {count}" for key, count in review["outcome_counts"].items())]
+
+    def section(name, rows):
+        lines.extend(["", heading + name])
+        lines.extend(bullet + review_line(row) for row in rows or ["(none)"])
+
+    section(f"Delivered ({review['delivered_count']})", [
+        " | ".join(field(d[key]) for key in ("task_id", "title", "worker", "created_at"))
+        for d in review["delivered"]])
+    rows = []
+    for issue in review["issues"]:
+        fields = [field(issue["file"]), issue["reason"]]
+        for key in ("task_id", "receipt_id", "first_file"):
+            if issue.get(key):
+                fields.append(f"{key}={field(issue[key])}")
+        rows.append(" | ".join(fields + issue.get("reasons", [])))
+    section(f"Issues ({review['issue_count']})", rows)
+    section(f"Archived without receipt ({review['archived_without_receipt_count']})", [
+        f"{field(t['task_id'])} | {field(t['title'])}" for t in review["archived_without_receipt"]])
+    section("Deliveries by worker", [f"{field(worker)}: {count}" for worker, count in review["worker_counts"].items()])
+    return lines
+
+
+def cmd_review(args):
+    review = build_review(args)
+    messages = render_review(review, args.format == "markdown")
+    code = 1 if args.fail_on_issues and review["issues"] else 0
+    return emit(args, code, messages, review=review)
 
 
 def cmd_failover(args):
@@ -576,6 +763,14 @@ def parse_args():
     p.add_argument("--include-archived", action="store_true", help="show archived tasks in the digest")
     p.add_argument("--fail-on-attention", action="store_true", help="exit 1 if any tasks need attention")
     p.set_defaults(fn=cmd_brief)
+    p = sp.add_parser("review", description="Review company deliveries and receipt declarations.")
+    p.add_argument("company")
+    p.add_argument("--receipts", metavar="DIR", help="override the company receipts directory")
+    p.add_argument("--since", metavar="ISO", help="inclusive start date or timestamp (UTC by default)")
+    p.add_argument("--until", metavar="ISO", help="inclusive end timestamp or full UTC date")
+    p.add_argument("--format", choices=("markdown", "text"), default="markdown")
+    p.add_argument("--fail-on-issues", action="store_true", help="exit 1 on receipt issues")
+    p.set_defaults(fn=cmd_review)
     for parser in sp.choices.values():
         parser.add_argument("--json", action="store_true", help="print one JSON result on stdout")
     return ap.parse_args()

@@ -97,9 +97,29 @@ With `--status` or `--owner`, the header shows the matching and total counts (fo
 
 The third command prints the full brief and exits `1` because `--fail-on-attention` is enabled and attention is needed. Input errors begin with `OPC_BRIEF_ERROR`.
 
+## Delivery review
+
+`review` scans the company's `tasks/*.json` and `receipts/*.json` read-only. All tasks and dates below are synthetic.
+
+```bash
+python3 scripts/opc.py review examples/synthetic-company --since 2026-01-01 --until 2026-01-07
+python3 scripts/opc.py review examples/synthetic-company --format text
+python3 scripts/opc.py review examples/synthetic-company --receipts examples/synthetic-company/receipts --json --fail-on-issues
+```
+
+The first command prints Markdown. Across two tasks, one receipt claims completion and passes the checks, giving `worker-b` one delivery. Use `--format text` for plain text or `--json` for the structured `review` object.
+
+- Both bounds on `created_at` are inclusive. Omit either for an open end. Timestamps default to UTC. A date alone starts at UTC midnight for `--since` and includes the whole UTC day for `--until`. Fractional seconds allow up to six digits. Invalid bounds produce `invalid_since` or `invalid_until`. Invalid receipt times produce `invalid_created_at` and are excluded from period counts.
+- `outcome_counts` counts reported outcomes in the window. To count toward `delivered` and `worker_counts`, a `completed` receipt must match a task, pass the default `verify` declaration checks and provide a nonblank string `worker`. Checks do not inspect artifacts. False completions include rejection reasons. A passing declaration with a missing or invalid worker produces `invalid_worker` and still counts as a reported completion.
+- Duplicate detection groups files by `receipt_id` across the full history. For each ID shared by multiple files, every receipt in the window or with an invalid timestamp gets one `duplicate_receipt_id` issue. Its `first_file` names the first other file in filename order. Counts include duplicates.
+- A missing default receipts directory means zero receipts. A symlink at that location, including a dangling link, produces `skipped_symlink_dir` and zero receipts. An explicit `--receipts` directory must exist and a symlink is an input error. Individual symlinked receipt files are skipped with `skipped_symlink`.
+- `issues` also lists orphans and invalid inputs. The informational `archived_without_receipt` list covers archived tasks with no passing completion declaration anywhere in the receipt history. This check does not require a valid worker or timestamp.
+- Markdown reports escape values from files. Plain text and the JSON `review` object preserve the original punctuation. JSON `messages` follows the selected report format.
+- Reviews exit `0` by default. With `--fail-on-issues`, receipt issues produce the full report and exit `1`. Task validation follows `brief`. Invalid tasks, directories or time bounds exit `1` with `OPC_REVIEW_ERROR`.
+
 ## Input errors and JSON output
 
-All six commands accept `--json` after the subcommand name or at the end of the arguments, as in `python3 scripts/opc.py status examples/synthetic-company --json`. stdout contains one JSON object with `command`, `ok`, `exit_code`, and the usual stdout lines in `messages`. stderr stays empty. On success, `status` also includes the `status` object and `verify` includes `scope` (default `declarations_only`).
+All seven commands accept `--json` after the subcommand name or at the end of the arguments, as in `python3 scripts/opc.py status examples/synthetic-company --json`. stdout contains one JSON object with `command`, `ok`, `exit_code`, and the usual stdout lines in `messages`. stderr stays empty. On success, `status` also includes the `status` object and `verify` includes `scope` (default `declarations_only`).
 
 After `--`, `--json` is a positional argument. With JSON output enabled, missing arguments and unknown options exit `2` with `error` set to `usage_error`. `--help` still prints help text. Plain output escapes characters the output encoding cannot represent.
 

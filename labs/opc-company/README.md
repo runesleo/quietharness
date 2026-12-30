@@ -97,9 +97,29 @@ python3 scripts/opc.py brief examples/synthetic-company --json --fail-on-attenti
 
 第三条命令会输出完整简报并返回 `1`，因为启用了 `--fail-on-attention` 且有待关注事项。输入错误以 `OPC_BRIEF_ERROR` 开头。
 
+## 交付复盘 review
+
+`review` 只读扫描公司的 `tasks/*.json` 和 `receipts/*.json`。以下任务和日期均为合成示例。
+
+```bash
+python3 scripts/opc.py review examples/synthetic-company --since 2026-01-01 --until 2026-01-07
+python3 scripts/opc.py review examples/synthetic-company --format text
+python3 scripts/opc.py review examples/synthetic-company --receipts examples/synthetic-company/receipts --json --fail-on-issues
+```
+
+第一条命令默认输出 Markdown。两项任务中有一条回执声明完成，通过检查后计入 `worker-b` 的交付数。用 `--format text` 输出纯文本，或用 `--json` 读取结构化的 `review` 对象。
+
+- 按回执的 `created_at` 筛选，起止均含，省略的边界不限。无时区时按 UTC 处理。只写日期时，`--since` 从 UTC 当天零点开始，`--until` 包含当天整日。秒的小数部分最多 6 位。边界无效时报 `invalid_since` 或 `invalid_until`。回执时间无效时报 `invalid_created_at`，不计入时段统计。
+- `outcome_counts` 逐条统计时段内声明的结果。计入 `delivered` 和 `worker_counts` 的 `completed` 回执必须匹配任务、通过默认 `verify` 声明检查，并提供非空白字符串 `worker`。检查不读取产物。假完成列出拒绝原因。通过声明检查但缺少有效 Worker 的回执报 `invalid_worker`，仅计入声明结果。
+- 按全部历史检查重复的 `receipt_id`。同一 ID 出现在多个文件时，时段内或时间无效的每条回执各报一次 `duplicate_receipt_id`，`first_file` 指向按文件名排序的首个其他文件。统计不去重。
+- 默认回执目录缺失时按零条处理。若该目录是符号链接（含失效链接），则报 `skipped_symlink_dir` 并按零条处理。显式指定的 `--receipts` 必须是已有目录，符号链接会触发输入错误。单个回执文件为符号链接时跳过并报 `skipped_symlink`。
+- `issues` 也列出孤立回执和无效输入。归档任务若在全部历史中都没有通过声明检查的完成回执，单独列入 `archived_without_receipt`，仅供参考。该检查不要求有效的 Worker 或时间戳。
+- Markdown 报告对文件中的值做转义。纯文本和 JSON 的 `review` 对象保留原有标点，`messages` 与所选输出格式一致。
+- 默认返回 `0`。加 `--fail-on-issues` 时，有回执问题就输出完整报告并返回 `1`。任务校验沿用 `brief`。任务、目录或时间范围输入错误返回 `1`，消息以 `OPC_REVIEW_ERROR` 开头。
+
 ## 输入错误与 JSON 输出
 
-六个子命令都支持 `--json`，可放在子命令名之后或参数末尾，例如 `python3 scripts/opc.py status examples/synthetic-company --json`。stdout 只输出一个 JSON 对象，包含 `command`、`ok`、`exit_code` 和按行保存原 stdout 的 `messages`，stderr 为空。成功时，`status` 另附 `status` 对象，`verify` 另附 `scope`（默认 `declarations_only`）。
+七个子命令都支持 `--json`，可放在子命令名之后或参数末尾，例如 `python3 scripts/opc.py status examples/synthetic-company --json`。stdout 只输出一个 JSON 对象，包含 `command`、`ok`、`exit_code` 和按行保存原 stdout 的 `messages`，stderr 为空。成功时，`status` 另附 `status` 对象，`verify` 另附 `scope`（默认 `declarations_only`）。
 
 `--` 之后的 `--json` 作为位置参数处理。启用 `--json` 时，缺少必填参数或使用未知选项会返回 `2`，JSON 中的 `error` 为 `usage_error`。`--help` 仍显示帮助文本。纯文本会转义输出编码无法表示的字符。
 
