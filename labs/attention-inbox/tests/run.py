@@ -28,9 +28,9 @@ VALID = "ATTENTION_EVENT_VALID"
 INVALID = "ATTENTION_EVENT_INVALID"
 
 
-def cli(command, *args, code=0):
+def cli(command, *args, code=0, stdin=None):
     proc = subprocess.run([sys.executable, SCRIPT, command, *args], capture_output=True,
-                          encoding="utf-8")
+                          encoding="utf-8", input=stdin)
     expect(proc.returncode == code and not proc.stderr, f"{command} {args}: {proc}")
     return proc.stdout
 
@@ -247,6 +247,10 @@ def test_output_failures():
     with os.fdopen(writer, "wb") as pipe:
         proc = subprocess.run([sys.executable, *args], stdout=pipe, stderr=subprocess.PIPE)
         expect(proc.returncode in (0, 141, -13) and not proc.stderr, f"broken pipe: {proc}")
+
+        proc = subprocess.run([sys.executable, SCRIPT, "diff", args[-1], args[-1]],
+                              stdout=pipe, stderr=subprocess.PIPE)
+        expect(proc.returncode == 141 and not proc.stderr, f"diff broken pipe: {proc}")
 
         for command in ("check", "render", "batch"):
             proc = subprocess.run([sys.executable, SCRIPT, command, ROOT / "fixtures"],
@@ -491,6 +495,166 @@ def test_adapters(path):
         expect_error("adapt", "--from", "opc", path.parent)
 
 
+def test_diff(path, decision, risk, completion):
+    # Synthetic snapshots and reference time.
+    before, after = path.with_suffix(".before"), path.with_suffix(".after")
+    args = ("diff", before, after, "--now", "2030-01-02T08:00:00+08:00")
+
+    def write(target, rows):
+        target.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+    def row(key, event=risk, **fields):
+        return dict(dict(event, dedupe_key=key, source_revision=1,
+                         occurred_at="2030-01-01T00:00:00Z"), **fields)
+
+    def keys(name):
+        return [item["dedupe_key"] for item in report[name]]
+
+    write(before, [row("back", completion), row("gone"), row("done"), row("up"),
+                   row("down", severity="critical"), row("ask"), row("alert", decision),
+                   row("summary"), row("gate", decision), row("question", decision),
+                   row("stable"), row("quiet", completion)])
+    write(after, [
+        row("new", occurred_at="2029-12-31T23:30:00"), row("back"),
+        row("done"), row("done", completion, source_revision="next"), row("done", source_revision=1.0),
+        row("up", severity="critical"), row("down"), row("ask", decision), row("alert"),
+        row("summary", summary="合成\n`test`\x1b[31mred\x1b[0m\t"),
+        row("gate", decision, decision=dict(decision["decision"], gate_id="other")),
+        row("question", decision, decision=dict(decision["decision"], question="Ready?")),
+        row("stable", completion, source_revision="z"), row("stable", source_revision="a",
+            occurred_at="2030-01-01T08:00:00+08:00"), row("stable", completion, source_revision="a"),
+        row("quiet", completion)])
+    raw = cli(*args, "--json")
+    report = json.loads(raw)
+    expected = dict(new=["new", "back"], resolved=["done", "gone"], escalated=["up", "ask"],
+                    deescalated=["alert", "down"], changed=["summary", "gate", "question"],
+                    unchanged=["stable"], overdue=["new"], unknown_age=[])
+    for group, names in expected.items():
+        expect(keys(group) == names and report["counts"][group] == len(names), group)
+    expect(report["status"] == "ok" and "合成" in raw, "UTF-8 report")
+    expect(report["escalated"][1]["previous"]["outcome"] == "RISK_ALERT", "previous outcome")
+    expect(report["new"][0]["age_hours"] == 24.5 and report["overdue"][0]["overdue_hours"] == .5,
+           "default SLA")
+    expect(report["unchanged"][0]["age_hours"] == 24, "offset boundary")
+    expect(cli(*args, "--format", "json") == raw, "diff alias")
+    expect(cli("diff", before, after, "--now", "2030-01-02T08:00:00.0+0800", "--json") == raw,
+           "compact ISO offset")
+    for flag in ("--fail-on-new", "--fail-on-overdue"):
+        expect(cli(*args, "--json", flag, code=1) == raw, "full report on " + flag)
+    text = cli(*args)
+    markdown = cli(*args, "--format", "markdown")
+    expect("合成 `test`red" in text and "overdue=0.5h" in text, text)
+    expect("## changed (3)" in markdown and r"合成 \`test\`red" in markdown, markdown)
+    expect(all(c not in text + markdown for c in ("\x1b", "\t", "[31m")), "unsafe diff")
+
+    write(before, [])
+    write(after, [row("unknown", occurred_at="unknown"), row("future", occurred_at="2031-01-01"),
+                  row("critical", severity="critical", occurred_at="2030-01-01T22:00:00Z"),
+                  row("high", occurred_at="2030-01-01T20:00:00Z"),
+                  row("medium", decision, occurred_at="2030-01-01T18:00:00Z")])
+    options = ("--sla-hours", "5", "--sla-hours-by-severity", "critical=1,high=4")
+    report = json.loads(cli(*args, "--json", *options))
+    expect(keys("new") == ["critical", "high", "future", "unknown", "medium"], "age ordering")
+    expect(keys("overdue") == ["critical", "medium"] and keys("unknown_age") == ["unknown"], "SLA")
+    expect(report["unknown_age"][0]["age_hours"] is None and report["new"][2]["age_hours"] == 0,
+           "unknown and future")
+    cli(*args, "--fail-on-new", *options, code=1)
+    cli(*args, "--fail-on-overdue")
+    cli("diff", after, after, "--now", "2030-01-02T00:00:00", "--fail-on-new")
+    cli("diff", after, after, "--now", "2030-01-02T00:00:00Z", "--fail-on-overdue", *options, code=1)
+    cli("diff", before, before, "--fail-on-overdue", "--fail-on-new")
+
+    for bad in ("0", "-2", "nan", "inf", "1e999", "bad", ""):
+        expect_error(*args, "--sla-hours", bad)
+        expect_error(*args, "--sla-hours-by-severity", "medium=" + bad)
+    for bad in ("high", "urgent=1", "low=2,"):
+        expect_error(*args, "--sla-hours-by-severity", bad)
+    expect_error("diff", before, after, "--now", "yesterday")
+    expect_error("diff", before, after, "--now", "2030-01-02T08:00:00+08:70")
+    expect_error(*args, "--json", "--format", "text")
+    expect_error(*args, "--format", "csv")
+    expect_error("diff", before)
+
+    before.write_bytes(b"\n{\n")
+    after.write_bytes(b"{}\n" + json.dumps(row("valid")).encode() + b"\n\xff")
+    report = json.loads(cli(*args, "--json", "--fail-on-new", code=1))
+    expect(report["status"] == "invalid" and keys("new") == ["valid"], "partial diff")
+    expect([(i["input"], i["line"]) for i in report["invalid"]] ==
+           [("before", 2), ("after", 1), ("after", 3)], "diff line numbers")
+    expect(report["errors"] == [dict(input="after", errors=["utf8"])], "diff binary")
+    report = json.loads(cli("diff", path.parent / "absent", path.parent, "--json", code=1))
+    expect(report["errors"] == [dict(input=side, errors=["read"]) for side in ("before", "after")],
+           "diff unreadable")
+
+
+def test_legacy_usage():
+    for command in ("check", "render", "batch", "digest", "adapt"):
+        options = ["--from", "needs-me"] if command == "adapt" else []
+        proc = subprocess.run([sys.executable, SCRIPT, command, *options, "input", "--bad"],
+                              capture_output=True, encoding="utf-8")
+        expect(proc.returncode == 2 and not proc.stdout and
+               "{check,render,batch,digest,adapt}" in proc.stderr, proc.stderr)
+
+
+def test_diff_boundaries(path, decision):
+    # All events and times here are synthetic.
+    empty = path.with_suffix(".empty")
+    empty.write_bytes(b"")
+    events = ROOT / "fixtures" / "events.jsonl"
+    boundary = ("diff", empty, events, "--sla-hours", "0.011", "--fail-on-overdue", "--now")
+    for fraction in ("599999", "6"):
+        report = json.loads(cli(*boundary, "2026-10-06T14:10:39." + fraction + "Z", "--json"))
+        expect(not report["overdue"], "at or below SLA")
+    late = (*boundary, "2026-10-06T14:10:39.600001Z")
+    expect("overdue=1µs" in cli(*late, code=1), "tiny overrun")
+    expect(json.loads(cli(*late, "--json", code=1))["overdue"][0]["overdue_hours"] > 0,
+           "rounded away positive excess")
+
+    def write(rows):
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+    write([dict(decision, occurred_at="20300101T120000+0800")])
+    args = ("diff", empty, path, "--now", "2030-01-03T00:00:00Z")
+    report = json.loads(cli(*args, "--json", "--fail-on-overdue", code=1))
+    expect(report["overdue"][0]["age_hours"] == 44, "basic timestamp")
+    for stamp in ("20300103T080000+0800", "2030-01-03 08:00+08", "20300103",
+                  "2030-01-02T23:30:00,000000-00:30"):
+        expect(json.loads(cli("diff", empty, path, "--now", stamp, "--json")) == report, stamp)
+    invalid = ["2030-01-01T00:00:00" + suffix for suffix in
+               ("+01:60:00", "+01:60", "-0160", "+24", "-24:00", ".0000009Z", "z")]
+    invalid += ["2030-W01-1", "2030-02-29", "2030-01-01X00:00:00", "20300101T12:0000"]
+    write([dict(decision, dedupe_key=stamp, occurred_at=stamp) for stamp in invalid])
+    report = json.loads(cli(*args, "--json", "--fail-on-overdue"))
+    expect(len(report["unknown_age"]) == len(invalid), "unsupported event timestamps")
+    for stamp in invalid:
+        expect_error("diff", empty, path, "--now", stamp)
+
+    value = r"\![x](url) <img> **a** _b_ | ~c~ &amp; `"
+    literal = r"\\\!\[x\]\(url\) \<img\> \*\*a\*\* \_b\_ \| \~c\~ \&amp\; \`"
+    write([dict(decision, dedupe_key=value, task_ref=value, summary=value,
+                occurred_at="2030-01-03", decision=dict(decision["decision"],
+                                                       gate_id=value, question=value))])
+    expect(cli(*args, "--format", "markdown").count(literal) == 5, "literal Markdown fields")
+    expect(cli(*args).count(value) == 5, "plain fields")
+    raw = cli(*args, "--json")
+    item = json.loads(raw)["new"][0]
+    expect(all(item[k] == value for k in ("dedupe_key", "task_ref", "summary", "gate_id", "question")),
+           "raw JSON fields")
+    data = path.read_text(encoding="utf-8")
+    expect(cli("diff", empty, "-", *args[3:], "--json", stdin=data) == raw, "after stdin")
+    expect(cli("diff", "-", empty, *args[3:], stdin=data) ==
+           cli("diff", path, empty, *args[3:]), "before stdin")
+    expect_error("diff", "-", "-")
+    override = "--sla-hours-by-severity"
+    expect_error(*args, override, "medium=1,medium=2")
+    expect_error(*args, override, "medium=1", override, "medium=2")
+    for flags in (("--json", "--format", "text", "--format", "json"),
+                  ("--format", "markdown", "--json", "--format=json"),
+                  ("--format=json", "--format=text", "--json")):
+        expect_error(*args, *flags)
+    expect(cli(*args, "--format=json", "--json", "--format=json") == raw, "JSON aliases")
+
+
 def main():
     decision = load("decision-required.json")
     waiting = load("internal-waiting.json")
@@ -510,6 +674,7 @@ def main():
     expect(mod.render(fake) == "SUPPRESS reason=no_concrete_user_decision", "decision without actions is not concrete")
 
     test_fixtures()
+    test_legacy_usage()
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "synthetic.json"
         test_inputs(path)
@@ -524,6 +689,8 @@ def main():
         test_opc_gates(path)
         test_opc_sanitizing(path)
         test_adapters(path)
+        test_diff(path, decision, risk, completion)
+        test_diff_boundaries(path, decision)
 
     print("ATTENTION_INBOX_TEST_OK")
 

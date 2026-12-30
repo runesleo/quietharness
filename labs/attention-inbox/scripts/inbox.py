@@ -4,9 +4,11 @@ import hashlib
 import json
 import math
 import re
+import string
 import sys
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from pathlib import Path, PureWindowsPath
 from decimal import Decimal, InvalidOperation
 
@@ -188,7 +190,7 @@ def process_event(raw, check=False, seen=None, include_event=False):
     return result
 
 
-def batch_results(path, include_event=False):
+def batch_results(path, include_event=False, number_utf8=False):
     seen = set()
     try:
         # Defer UTF-8 errors to the offending line even when the reader reads ahead.
@@ -199,7 +201,10 @@ def batch_results(path, include_event=False):
                 if line.strip():
                     yield {"line": number, **process_event(line, seen=seen, include_event=include_event)}
     except UnicodeEncodeError:
-        yield {"status": INVALID, "errors": ["utf8"]}
+        error = {"status": INVALID, "errors": ["utf8"]}
+        if number_utf8:
+            error["line"] = number
+        yield error
     except OSError:
         yield {"status": INVALID, "errors": ["read"]}
 
@@ -332,6 +337,208 @@ def digest(args):
     else:
         print_digest(report, args.format == "markdown")
     return int(report["status"] == "invalid")
+
+
+CHANGES = ("new", "resolved", "escalated", "deescalated", "changed", "unchanged")
+
+
+# Match the same calendar and clock forms on every supported Python version.
+TIMESTAMP = re.compile(
+    r"(?P<year>\d{4})(?P<dash>-?)(?P<month>\d{2})(?P=dash)(?P<day>\d{2})"
+    r"(?:[T ](?P<hour>\d{2})(?P<colon>:?)(?P<minute>\d{2})"
+    r"(?:(?P=colon)(?P<second>\d{2})(?:[.,](?P<fraction>\d{1,6}))?)?"
+    r"(?:Z|(?P<sign>[+-])(?P<zh>[01]\d|2[0-3])(?::?(?P<zm>[0-5]\d))?)?)?",
+    re.ASCII,
+)
+
+
+def utc_time(stamp):
+    match = TIMESTAMP.fullmatch(stamp)
+    if not match:
+        return None
+    parts = match.groupdict("0")
+    offset = timedelta(hours=int(parts["zh"]), minutes=int(parts["zm"]))
+    zone = timezone(-offset if parts["sign"] == "-" else offset)
+    try:
+        instant = datetime(int(parts["year"]), int(parts["month"]), int(parts["day"]),
+                           int(parts["hour"]), int(parts["minute"]), int(parts["second"]),
+                           int(parts["fraction"].ljust(6, "0")), tzinfo=zone)
+        return instant.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def sla_limits(args, parser):
+    def hours(value):
+        try:
+            number = Decimal(value)
+        except (ValueError, InvalidOperation):
+            parser.error("expected a number of SLA hours")
+        if not number.is_finite() or not 0 < float(number) < math.inf:
+            parser.error("SLA hours must be positive and finite")
+        return Fraction(number)
+
+    limits = dict.fromkeys(SEVERITIES, hours(args.sla_hours))
+    seen = set()
+    for overrides in args.sla_hours_by_severity:
+        for pair in overrides.split(","):
+            severity, sep, value = pair.strip().partition("=")
+            if not sep or severity not in limits:
+                parser.error("expected severity=hours in --sla-hours-by-severity")
+            if severity in seen:
+                parser.error("duplicate severity in --sla-hours-by-severity: " + severity)
+            seen.add(severity)
+            limits[severity] = hours(value)
+    return limits
+
+
+def attention_snapshot(path, side, report):
+    items = {}
+    for result in batch_results(0 if path == "-" else path, include_event=True, number_utf8=True):
+        if "errors" in result:
+            report["status"] = "invalid"
+            issue = dict(input=side, errors=result["errors"])
+            if "line" in result:
+                report["invalid"].append(dict(issue, line=result["line"]))
+            if "line" not in result or result["errors"] == ["utf8"]:
+                report["errors"].append(issue)
+            continue
+        # Revisions are opaque. Only the first delivery of each revision counts.
+        if result["reason"] == "duplicate":
+            continue
+        event = result["event"]
+        key = event["dedupe_key"]
+        if result["outcome"] == "SUPPRESS":
+            items.pop(key, None)
+            continue
+        decision = event.get("decision", {})
+        items[key] = dict(dedupe_key=key, task_ref=event["task_ref"], outcome=result["outcome"],
+                          severity=event["severity"], occurred_at=event["occurred_at"],
+                          summary=event["summary"], gate_id=decision.get("gate_id", ""),
+                          question=decision.get("question", ""))
+    return items
+
+
+def change_category(old, current):
+    if old is None:
+        return "new"
+    if current is None:
+        return "resolved"
+    if old["outcome"] != current["outcome"]:
+        return "escalated" if current["outcome"] == "ACTION_REQUIRED" else "deescalated"
+    if old["severity"] != current["severity"]:
+        increased = SEVERITIES.index(current["severity"]) > SEVERITIES.index(old["severity"])
+        return "escalated" if increased else "deescalated"
+    if any(old[k] != current[k] for k in ("summary", "gate_id", "question")):
+        return "changed"
+    return "unchanged"
+
+
+MICROSECOND = timedelta(microseconds=1)
+HOUR_US = 3_600_000_000
+
+
+def display_hours(hours):
+    value = float(hours)
+    return round(value, 6) or value
+
+
+def collect_diff(args, now, limits):
+    report = dict(status="ok", now=now.isoformat(), invalid=[], errors=[])
+    groups = CHANGES + ("overdue", "unknown_age")
+    report.update({name: [] for name in groups})
+    before = attention_snapshot(args.before, "before", report)
+    after = attention_snapshot(args.after, "after", report)
+    ordered = []
+    for key in before.keys() | after.keys():
+        old, current = before.get(key), after.get(key)
+        category = change_category(old, current)
+        item = current or old
+        instant = utc_time(item["occurred_at"])
+        age = Fraction(max(0, (now - instant) // MICROSECOND), HOUR_US) if instant else None
+        rank = (-SEVERITIES.index(item["severity"]), -age if age is not None else 1, key)
+        ordered.append((rank, category, item, age))
+        if category in ("changed", "escalated", "deescalated"):
+            item["previous"] = old
+
+    for _, category, item, age in sorted(ordered):
+        report[category].append(item)
+        if category == "resolved":
+            continue
+        limit = limits[item["severity"]]
+        item.update(age_hours=None if age is None else display_hours(age), sla_hours=float(limit),
+                    overdue_hours=None if age is None else display_hours(max(0, age - limit)))
+        if age is None:
+            report["unknown_age"].append(item)
+        elif age > limit:
+            report["overdue"].append(item)
+    report["counts"] = {name: len(report[name]) for name in groups + ("invalid",)}
+    return report
+
+
+MARKDOWN_ESCAPES = str.maketrans({c: "\\" + c for c in string.punctuation})
+
+
+def print_diff(report, markdown):
+    def field_value(value):
+        return single_line(value).translate(MARKDOWN_ESCAPES) if markdown else value
+
+    def describe(item):
+        line = (f"[{item['severity']}] {item['outcome']} "
+                f"task={field_value(item['task_ref'])} {field_value(item['summary'])}")
+        for field in ("gate_id", "question"):
+            if item[field]:
+                line += f" {field}={field_value(item[field])}"
+        return line
+
+    heading = "## " if markdown else ""
+    print(f"{heading}Attention diff ({report['status']}) at {report['now']}")
+    for name in CHANGES + ("overdue", "unknown_age"):
+        print(f"\n{heading}{name} ({len(report[name])})")
+        for item in report[name]:
+            line = "key=" + field_value(item["dedupe_key"])
+            if name in CHANGES:
+                if "previous" in item:
+                    line += " " + describe(item["previous"]) + " ->"
+                line += " " + describe(item)
+            if name != "resolved":
+                age = item["age_hours"]
+                line += " age=unknown" if age is None else f" age={age}h"
+                line += f" SLA={item['sla_hours']}h"
+                if name == "overdue":
+                    extra = item["overdue_hours"]
+                    if extra >= 1e-6:
+                        line += f" overdue={extra}h"
+                    else:
+                        line += f" overdue={extra * HOUR_US:g}µs" if extra else " overdue=<1µs"
+            print("- " + single_line(line))
+    for issue in report["invalid"]:
+        print(issue["input"] + " " + format_result(issue))
+    for issue in report["errors"]:
+        if issue["errors"] != ["utf8"]:  # Already shown with its line number.
+            print(issue["input"] + " " + format_result(issue))
+
+
+def diff(args, parser):
+    if args.before == args.after == "-":
+        parser.error("only one snapshot may read stdin")
+    if args.json:
+        for fmt in args.format:
+            if fmt != "json":
+                parser.error("--json conflicts with --format " + fmt)
+    output = "json" if args.json else (args.format or ["text"])[-1]
+    now = datetime.now(timezone.utc) if args.now is None else utc_time(args.now)
+    if now is None:
+        parser.error("--now requires a valid date or timestamp with at most 6 fractional digits")
+    report = collect_diff(args, now, sla_limits(args, parser))
+    if output == "json":
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        print_diff(report, output == "markdown")
+    if report["status"] == "invalid":
+        return 1
+    return int(bool((args.fail_on_overdue and report["overdue"]) or
+                    (args.fail_on_new and report["new"])))
 
 
 def fingerprint(value):
@@ -496,8 +703,30 @@ def adapt(args):
     return 1
 
 
+class InboxParser(argparse.ArgumentParser):
+    def error(self, message):
+        if sys.argv[1:2] == ["diff"]:
+            self.exit(1, "diff: " + single_line(message) + "\n")
+        super().error(message)
+
+
+def add_diff_parser(sub):
+    compare = sub.add_parser("diff", help="compare two JSONL snapshots and show waiting times")
+    compare.add_argument("before", help="JSONL path or - for stdin")
+    compare.add_argument("after", help="JSONL path or - for stdin")
+    compare.add_argument("--now", metavar="ISO", help="reference time (default: current UTC)")
+    compare.add_argument("--sla-hours", default="24", metavar="H")
+    compare.add_argument("--sla-hours-by-severity", action="append", default=[],
+                         metavar="critical=H,high=H,medium=H,low=H")
+    compare.add_argument("--format", action="append", default=[], choices=("text", "markdown", "json"))
+    compare.add_argument("--json", action="store_true", help="alias for --format json")
+    compare.add_argument("--fail-on-overdue", action="store_true")
+    compare.add_argument("--fail-on-new", action="store_true")
+    return compare
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Reference Attention Inbox policy CLI")
+    parser = InboxParser(description="Reference Attention Inbox policy CLI")
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("check", "render", "batch"):
         p = sub.add_parser(name)
@@ -518,8 +747,13 @@ def main():
     adapter.add_argument("--source")
     adapter.add_argument("--severity", choices=SEVERITIES)
     adapter.add_argument("--include-completed", action="store_true", help="include checked checklist items")
+    # Keep the original top-level usage in errors from existing commands.
+    if len(sys.argv) < 2 or sys.argv[1] not in sub.choices:
+        compare = add_diff_parser(sub)
     args = parser.parse_args()
 
+    if args.command == "diff":
+        return diff(args, compare)
     if args.command == "adapt":
         return adapt(args)
     if args.command == "digest":
