@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from itertools import permutations
 from pathlib import Path
 import hashlib, json, os, shutil, subprocess, sys, tempfile
 ROOT=Path(__file__).resolve().parents[1]; OPC=ROOT/"scripts/opc.py"
@@ -65,6 +66,8 @@ for args, command in [(["verify", "--json"], "verify"),
                       (["brief", "--json"], "brief"),
                       (["brief", "--json", company, "--unknown"], "brief"),
                       (["brief", company, "--format", "html", "--json"], "brief"),
+                      (["review", "--json"], "review"),
+                      (["review", company, "--format", "html", "--json"], "review"),
                       (["--json"], None)]:
     result = subprocess.run([sys.executable, OPC, *args], capture_output=True)
     assert result.returncode == 2 and not result.stderr and len(result.stdout.splitlines()) == 1, result
@@ -363,6 +366,7 @@ assert "## Needs Attention\nNone." in output and "research" not in output
 assert check_brief(company, "--stale-hours", "23.9")[0]["stale_count"] == 2
 fractional, _ = check_brief(company, timestamp="2026-01-02T09:00:00.1Z")
 assert fractional["as_of"] == "2026-01-02T09:00:00.100000Z" and fractional["stale_count"] == 2
+assert check_brief(company, timestamp="2026-01-02T09:00:00.1000009Z")[0] == fractional
 for flag, value, reason in [
     ("--status", "active,other", "invalid_status"), ("--status", "waiting,", "invalid_status"),
     ("--now", "2026-01-01T09.5Z", "invalid_now"),
@@ -482,5 +486,174 @@ with tempfile.TemporaryDirectory(prefix="opc-synthetic-brief-") as tmp:
     assert archived["company_work_continuing"]
     assert "Work continuing (filtered): no | Tasks: 1/7 (filtered)" in output
     assert archived["tasks"] == full["tasks"][-1:] and not archived["work_continuing"]
+
+def findings(report):
+    return sorted((item["reason"], item["file"]) for item in report["issues"])
+
+
+def check_review(directory, *options, code=0):
+    args = ["review", directory, *options]
+    output = run(args, code)
+    result = subprocess.run([sys.executable, OPC, "review", "--json", directory, *options],
+                            text=True, capture_output=True)
+    assert result.returncode == code and not result.stderr and len(result.stdout.splitlines()) == 1, result
+    envelope = json.loads(result.stdout)
+    review = envelope.pop("review")
+    assert envelope == dict(command="review", ok=code == 0, exit_code=code, messages=output.splitlines())
+    assert review["issue_count"] == len(review["issues"])
+    assert review["delivered_count"] == len(review["delivered"]) == sum(review["worker_counts"].values())
+    return review, output
+
+
+review, output = check_review(company, "--fail-on-issues")
+assert output.startswith("# OPC Delivery Review") and "## Issues (0)" in output
+assert review["task_count"] == 2 and review["receipt_count"] == 1
+assert review["worker_counts"] == {"worker-b": 1}
+assert review["delivered"][0]["task_id"] == "product-release"
+assert review["outcome_counts"] == dict(completed=1, blocked=0, negative_result=0, partial=0)
+for options, reason in [
+    (["--since", "2026-01-01T10:00:00.0000009Z", "--until", "2026-01-01T10:00:00.0000001Z"], "invalid_since"),
+    (["--until", "2026-01-01T10:00:00,0000001+00:00"], "invalid_until"),
+    (["--since", "bad"], "invalid_since"),
+    (["--until", "2026-02-30"], "invalid_until"),
+    (["--since", "2026-01-03", "--until", "2026-01-02"], "since_after_until"),
+]:
+    check(["review", company, *options], 1, "OPC_REVIEW_ERROR " + reason)
+
+with tempfile.TemporaryDirectory() as tmp:
+    d = Path(tmp)
+    tasks = d / "tasks"
+    tasks.mkdir()
+    path = tasks / "a.json"
+    task = dict(id="synthetic-a", status="archived", title="Demo\nTitle\x1b", owner="ops",
+                downstream_requires_ack=True)
+    path.write_text("{")
+    check(["review", d], 1, f"OPC_REVIEW_ERROR {path}:unreadable_json:JSONDecodeError")
+    path.write_text("{}")
+    check(["review", d], 1, f"OPC_REVIEW_ERROR {path}:missing_id")
+    path.write_text(json.dumps(task))
+    other = tasks / "b.json"
+    other.write_text(json.dumps(task))
+    check(["review", d], 1, f"OPC_REVIEW_ERROR {other}:duplicate_id")
+    other.unlink()
+    review, output = check_review(d, "--fail-on-issues")
+    assert review["receipt_count"] == 0 and review["archived_without_receipt_count"] == 1
+    assert "Demo Title" in output and "\x1b" not in output
+    receipts = d / "alternate"
+    for folder, reason in [(receipts, "receipts_dir_not_found"), (path, "not_a_directory")]:
+        check(["review", d, "--receipts", folder], 1, f"OPC_REVIEW_ERROR {folder}:{reason}")
+    receipts.mkdir()
+    override = ["--receipts", receipts]
+
+    def add(name, **fields):
+        receipt = dict(task_id=task["id"], receipt_id=name, outcome="completed",
+                       worker="Worker\r\nOne", created_at="2026-01-02T00:00:00Z")
+        receipt.update(fields)
+        (receipts / (name + ".json")).write_text(json.dumps(receipt))
+
+    add("false")
+    review, output = check_review(d, *override)
+    assert review["archived_without_receipt_count"] == 1 and not review["delivered"]
+    assert review["issues"][0]["reason"] == "false_completion"
+    reasons = ["missing_artifact", "missing_validation", "missing_owner_writeback", "missing_semantic_ack"]
+    assert review["issues"][0]["reasons"] == reasons and all(reason in output for reason in reasons)
+    check(["verify", "--task", path, "--receipt", receipts / "false.json"], 1,
+          "\n".join("OPC_VERIFY_REJECT " + reason for reason in reasons))
+    proof = dict(artifacts=["demo"], validation=["ok"], owner_writeback=True,
+                 downstream_ack={"status": "DEFERRED"})
+    add("first", **proof)
+    add("last", created_at="2026-01-02T23:59:59.999999Z", **proof)
+    add("later", outcome="partial", created_at="2026-01-03T00:00:00Z")
+    add("before", outcome="blocked", created_at="2026-01-02T00:30:00+01:00")
+    add("negative", outcome="negative_result")
+    review, output = check_review(d, *override, "--since", "2026-01-02", "--until", "2026-01-02",
+                                  "--format", "text", "--fail-on-issues", code=1)
+    assert review["receipt_count"] == 4 and review["worker_counts"] == {"Worker\r\nOne": 2}
+    assert review["outcome_counts"] == dict(completed=3, blocked=0, negative_result=1, partial=0)
+    assert "#" not in output and "\n- " not in output and "Worker One: 2" in output
+    review, _ = check_review(d, *override, "--since", "2026-01-03", "--until", "2026-01-03T01:00+0100",
+                             "--fail-on-issues")
+    assert review["receipt_count"] == review["outcome_counts"]["partial"] == 1
+    assert not review["delivered"] and not review["archived_without_receipt"]
+
+    add("orphan", receipt_id="first", task_id="unknown", outcome="blocked")
+    add("bad", task_id=[], receipt_id=" ", outcome={}, created_at="invalid")
+    (receipts / "broken.json").write_text("{")
+    (receipts / "array.json").write_text("[]")
+    (receipts / "link.json").symlink_to(path)
+    (receipts / "ignored.txt").write_text("{")
+    snapshot = {p: p.read_bytes() for p in d.rglob("*") if p.is_file()}
+    review, output = check_review(d, *override, "--fail-on-issues", code=1)
+    assert snapshot == {p: p.read_bytes() for p in d.rglob("*") if p.is_file()}
+    assert review["receipt_count"] == 7 and review["delivered_count"] == 2
+
+    assert findings(review) == sorted([
+        ("false_completion", "false.json"), ("duplicate_receipt_id", "orphan.json"),
+        ("duplicate_receipt_id", "first.json"), ("orphan_receipt", "orphan.json"),
+        ("invalid_created_at", "bad.json"), ("missing_task_id", "bad.json"),
+        ("missing_receipt_id", "bad.json"), ("invalid_outcome", "bad.json"),
+        ("unreadable_json:JSONDecodeError", "broken.json"), ("not_an_object", "array.json"),
+        ("skipped_symlink", "link.json"),
+    ])
+    assert "first_file=first.json" in output
+    all_findings = findings(review)
+    review, _ = check_review(d, *override, "--since", "2026-01-04")
+    assert not review["receipt_count"]
+    assert findings(review) == sorted(pair for pair in all_findings
+                                      if pair[1] in ("bad.json", "broken.json", "array.json", "link.json"))
+
+    default = d / "receipts"
+    for target in (receipts, d / "missing"):
+        default.symlink_to(target, target_is_directory=True)
+        review, _ = check_review(d, "--fail-on-issues", code=1)
+        assert findings(review) == [("skipped_symlink_dir", "receipts")]
+        assert not review["receipt_count"] and review["archived_without_receipt_count"] == 1
+        check(["review", d, "--receipts", default], 1, f"OPC_REVIEW_ERROR {default}:skipped_symlink_dir")
+        default.unlink()
+
+    receipts = default
+    receipts.mkdir()
+    inside, outside, invalid = "2026-01-02T00:00:00Z", "2026-01-01T00:00:00Z", "invalid"
+    for dates in permutations((inside, outside, invalid)):
+        expected = []
+        for name, date in zip("abc", dates):
+            add(name, receipt_id="same", created_at=date, **proof)
+            if date != outside:
+                expected.append(("duplicate_receipt_id", name + ".json", "b.json" if name == "a" else "a.json"))
+            if date == invalid:
+                expected.append(("invalid_created_at", name + ".json", None))
+        review, _ = check_review(d, "--since", "2026-01-02")
+        assert sorted((i["reason"], i["file"], i.get("first_file")) for i in review["issues"]) == sorted(expected)
+        assert review["receipt_count"] == review["delivered_count"] == 1
+
+    add("b", worker="  ", **proof)
+    add("c", worker=42, **proof)
+    (receipts / "a.json").write_text(json.dumps(dict(proof, task_id=task["id"], receipt_id="a",
+                                                     outcome="completed", created_at=inside)))
+    review, _ = check_review(d, "--fail-on-issues", code=1)
+    assert findings(review) == [("invalid_worker", name + ".json") for name in "abc"]
+    assert review["outcome_counts"]["completed"] == 3 and not review["delivered"]
+    assert not review["archived_without_receipt"]
+
+    add("a", created_at="2026-01-02T00:00:00.0000009Z", **proof)
+    add("b", created_at="2026-01-02T00:00:00,0000001+0000", **proof)
+    add("c", created_at=outside, **proof)
+    review, _ = check_review(d, "--since", inside, "--until", inside)
+    assert findings(review) == [("invalid_created_at", "a.json"), ("invalid_created_at", "b.json")]
+    assert not review["receipt_count"] and not review["delivered"] and not sum(review["outcome_counts"].values())
+
+    worker = r"- ![x](https://example.org) <b> *a_b* |`x`\end"
+    escaped = r"\- !\[x\](https://example.org) \<b\> \*a\_b\* \|\`x\`\\end"
+    path.write_text(json.dumps(dict(task, title="# [demo]")))
+    add("a", worker=worker, **proof)
+    add("b", outcome="blocked")
+    add("c", outcome="partial")
+    add("#[bad]", task_id="<unknown>", receipt_id="x_y", outcome="blocked")
+    review, markdown = check_review(d)
+    plain, output = check_review(d, "--format", "text")
+    assert review == plain and review["worker_counts"] == {worker: 1}
+    assert markdown.count(escaped) == 2 and worker not in markdown and output.count(worker) == 2
+    assert r"\# \[demo\]" in markdown and "# [demo]" in output
+    assert r"\#\[bad\].json | orphan_receipt | task_id=\<unknown\> | receipt_id=x\_y" in markdown
 
 print("OPC_TEST_OK")
