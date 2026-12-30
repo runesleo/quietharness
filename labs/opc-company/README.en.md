@@ -79,9 +79,27 @@ python3 tests/run.py
 
 All fixture paths above are relative to `labs/opc-company`. If an agent runs from the repository root, either `cd labs/opc-company` first or prefix the paths accordingly.
 
+## Daily company brief
+
+`brief` generates a Markdown standup with attention items, owner and worker workloads, and next actions. The tasks and timestamps below are synthetic.
+
+```bash
+python3 scripts/opc.py brief examples/synthetic-company --now 2026-01-02T09:00:00Z
+python3 scripts/opc.py brief examples/synthetic-company --format text --status active,waiting --owner product
+python3 scripts/opc.py brief examples/synthetic-company --json --fail-on-attention
+```
+
+In the first example both active tasks are exactly 24 hours old. Only the research task needs attention because it awaits downstream acknowledgement. Active and waiting tasks become stale only when their age exceeds `--stale-hours` (default 24). Omitting `--now` uses current UTC time.
+
+With `--status` or `--owner`, the header shows the matching and total counts (for example, `Tasks: 1/2 (filtered)`). In JSON, `brief.total_task_count` counts all tasks and `brief.company_work_continuing` indicates whether any task is active company-wide. `brief.task_count`, `brief.work_continuing`, and workloads reflect only matching tasks.
+
+`brief` checks task fields and duplicate IDs before filtering. Only a nonempty `decision_gate` object triggers a decision alert. Fractional timestamps must include explicit seconds. Archived tasks count toward totals and never trigger attention. Show them in the digest with `--include-archived` or by including `archived` in `--status`.
+
+The third command prints the full brief and exits `1` because `--fail-on-attention` is enabled and attention is needed. Input errors begin with `OPC_BRIEF_ERROR`.
+
 ## Input errors and JSON output
 
-All five commands accept `--json` after the subcommand name or at the end of the arguments, as in `python3 scripts/opc.py status examples/synthetic-company --json`. stdout contains one JSON object with `command`, `ok`, `exit_code`, and the usual stdout lines in `messages`. stderr stays empty. On success, `status` also includes the `status` object and `verify` includes `scope` (default `declarations_only`).
+All six commands accept `--json` after the subcommand name or at the end of the arguments, as in `python3 scripts/opc.py status examples/synthetic-company --json`. stdout contains one JSON object with `command`, `ok`, `exit_code`, and the usual stdout lines in `messages`. stderr stays empty. On success, `status` also includes the `status` object and `verify` includes `scope` (default `declarations_only`).
 
 After `--`, `--json` is a positional argument. With JSON output enabled, missing arguments and unknown options exit `2` with `error` set to `usage_error`. `--help` still prints help text. Plain output escapes characters the output encoding cannot represent.
 

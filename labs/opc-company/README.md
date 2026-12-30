@@ -79,9 +79,27 @@ python3 tests/run.py
 
 以上 fixture 路径都相对于 `labs/opc-company`。如果 Agent 从仓库根目录执行，应先 `cd labs/opc-company`，或自行补齐路径前缀。
 
+## 每日公司简报
+
+`brief` 默认生成 Markdown，列出待关注事项、Owner 和 Worker 的工作量以及各任务的下一步。以下任务和时间均为合成示例。
+
+```bash
+python3 scripts/opc.py brief examples/synthetic-company --now 2026-01-02T09:00:00Z
+python3 scripts/opc.py brief examples/synthetic-company --format text --status active,waiting --owner product
+python3 scripts/opc.py brief examples/synthetic-company --json --fail-on-attention
+```
+
+第一条命令中，两项活跃任务都恰好 24 小时未更新，只有研究任务等待下游确认。仅当活跃或等待中的任务超过 `--stale-hours`（默认 24 小时）才标记为过期。省略 `--now` 时使用当前 UTC 时间。
+
+使用 `--status` 或 `--owner` 时，简报顶部显示匹配数和总数（如 `Tasks: 1/2 (filtered)`）。JSON 中的 `brief.total_task_count` 和 `brief.company_work_continuing` 分别表示全公司的任务总数和是否有活跃任务。`brief.task_count`、`brief.work_continuing` 和工作量只统计匹配的任务。
+
+`brief` 在筛选前检查任务字段和 ID 是否重复。只有非空的 `decision_gate` 对象才触发决策提醒。时间中的小数部分只能跟在秒之后。归档任务计入统计，永不触发提醒。加 `--include-archived` 或在 `--status` 中指定 `archived` 即可在任务列表中显示它们。
+
+第三条命令会输出完整简报并返回 `1`，因为启用了 `--fail-on-attention` 且有待关注事项。输入错误以 `OPC_BRIEF_ERROR` 开头。
+
 ## 输入错误与 JSON 输出
 
-五个子命令都支持 `--json`，可放在子命令名之后或参数末尾，例如 `python3 scripts/opc.py status examples/synthetic-company --json`。stdout 只输出一个 JSON 对象，包含 `command`、`ok`、`exit_code` 和按行保存原 stdout 的 `messages`，stderr 为空。成功时，`status` 另附 `status` 对象，`verify` 另附 `scope`（默认 `declarations_only`）。
+六个子命令都支持 `--json`，可放在子命令名之后或参数末尾，例如 `python3 scripts/opc.py status examples/synthetic-company --json`。stdout 只输出一个 JSON 对象，包含 `command`、`ok`、`exit_code` 和按行保存原 stdout 的 `messages`，stderr 为空。成功时，`status` 另附 `status` 对象，`verify` 另附 `scope`（默认 `declarations_only`）。
 
 `--` 之后的 `--json` 作为位置参数处理。启用 `--json` 时，缺少必填参数或使用未知选项会返回 `2`，JSON 中的 `error` 为 `usage_error`。`--help` 仍显示帮助文本。纯文本会转义输出编码无法表示的字符。
 
