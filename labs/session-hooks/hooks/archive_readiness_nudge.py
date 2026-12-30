@@ -22,6 +22,7 @@ import os
 import re
 import sys
 
+MAX_EVENT_CHARS = 262144
 LANG = (os.environ.get("SESSION_HOOKS_LANG") or "en").strip().lower()
 
 # Both languages are always accepted, whatever SESSION_HOOKS_LANG says.
@@ -74,8 +75,12 @@ def check(payload: dict) -> dict:
         return {"decision": "block", "reason": _msg(REASON)}
     verdict = (match.group("zh") or match.group("en") or "").lower()
     if verdict in _READY:
-        for task in payload.get("background_tasks") or []:
-            if isinstance(task, dict) and task.get("status") in _ACTIVE:
+        tasks = payload.get("background_tasks")
+        if not isinstance(tasks, list):
+            return {}
+        for task in tasks:
+            status = task.get("status") if isinstance(task, dict) else None
+            if isinstance(status, str) and status in _ACTIVE:
                 return {"decision": "block", "reason": _msg(RUNNING)}
     return {}
 
@@ -84,12 +89,18 @@ def main() -> int:
     if (os.environ.get("ARCHIVE_CHECK_DISABLED") or "").strip() == "1":
         return 0
     try:
-        payload = json.loads(sys.stdin.read(262144) or "{}")
-    except (ValueError, OSError):
+        # Keep the event size limit independent of the optional BOM.
+        sys.stdin.reconfigure(encoding="utf-8-sig")
+        raw = sys.stdin.read(MAX_EVENT_CHARS + 1)
+        if len(raw) > MAX_EVENT_CHARS:
+            return 0
+        payload = json.loads(raw or "{}")
+        decision = check(payload)
+        if decision and sys.stdout is not None:
+            with sys.stdout:  # close here so a failed flush cannot recur at interpreter shutdown
+                print(json.dumps(decision, ensure_ascii=False))
+    except (ValueError, OSError, RecursionError, AttributeError, TypeError):
         return 0
-    decision = check(payload)
-    if decision:
-        print(json.dumps(decision, ensure_ascii=False))
     return 0
 
 

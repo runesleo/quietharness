@@ -14,6 +14,8 @@
 | [`archive_readiness_nudge.py`](hooks/archive_readiness_nudge.py) | Stop | 对话越堆越多，分不清哪个做完了、哪个还挂着事 |
 | [`needs_me_surface.py`](hooks/needs_me_surface.py) | SessionStart + UserPromptSubmit | 脚本和 Agent 写下的「需要你决定」的事，写完就没人看 |
 
+三个钩子都接受带或不带 UTF-8 BOM 的标准输入 JSON。清单开头的 BOM 不影响条目识别和指纹。数值配置为空或无效（包括 `NaN` 和无穷大）时，各项分别回退到默认值 `NEEDS_ME_MAX_EMIT=40`、`TITLE_NUDGE_MINUTES=60`、`TITLE_NUDGE_FIRST=2`。
+
 ## 先试一次
 
 ```bash
@@ -130,7 +132,7 @@ cp hooks/*.py ~/.claude/hooks/
 
 ## 已验证
 
-`python3 tests/run.py` 用临时 HOME 喂合成事件，20 个用例全部通过（`SESSION_HOOKS_TESTS_OK 20`，Python 3.14）。三个钩子作者每天在用；这证明的是钩子行为可重复，不代表在你的 Claude Code 版本上一定拿得到同样的事件字段。
+`python3 tests/run.py` 用临时 HOME 喂合成事件，33 个用例全部通过（`SESSION_HOOKS_TESTS_OK 33`，Python 3.9 / 3.13）。三个钩子作者每天在用；这证明的是钩子行为可重复，不代表在你的 Claude Code 版本上一定拿得到同样的事件字段。
 
 ## 接下来
 

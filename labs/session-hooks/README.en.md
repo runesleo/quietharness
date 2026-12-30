@@ -14,6 +14,8 @@ Three Claude Code hooks for the three ways long-running agent sessions drift: ti
 | [`archive_readiness_nudge.py`](hooks/archive_readiness_nudge.py) | Stop | Sessions pile up and you cannot tell which are done |
 | [`needs_me_surface.py`](hooks/needs_me_surface.py) | SessionStart + UserPromptSubmit | Scripts and agents write down "needs your decision" items that nobody reads |
 
+All three hooks accept JSON on stdin with or without a leading UTF-8 BOM. A leading BOM in the checklist does not affect item matching or fingerprints. Empty or invalid numeric settings (including `NaN` and infinity) fall back independently to `NEEDS_ME_MAX_EMIT=40`, `TITLE_NUDGE_MINUTES=60` and `TITLE_NUDGE_FIRST=2`.
+
 ## Try it once
 
 ```bash
@@ -129,7 +131,7 @@ Not a task system, a reminder service or an archiving tool. Each hook does one t
 
 ## Verified
 
-`python3 tests/run.py` feeds synthetic events with a throwaway HOME; all 20 cases pass (`SESSION_HOOKS_TESTS_OK 20`, Python 3.14). The author runs all three hooks daily. This shows the hook behaviour is repeatable, not that your Claude Code version sends the same event fields.
+`python3 tests/run.py` feeds synthetic events with a throwaway HOME; all 33 cases pass (`SESSION_HOOKS_TESTS_OK 33`, Python 3.9 / 3.13). The author runs all three hooks daily. This shows the hook behaviour is repeatable, not that your Claude Code version sends the same event fields.
 
 ## Roadmap
 

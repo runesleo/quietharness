@@ -34,11 +34,6 @@ def _env(name: str, default: str = "") -> str:
     return (os.environ.get(name) or default).strip()
 
 
-SOURCE = Path(_env("NEEDS_ME_PATH") or Path.home() / ".claude/needs-me.md").expanduser()
-SEEN_DIR = Path(
-    _env("NEEDS_ME_SEEN_DIR") or Path.home() / ".local/state/claude-session-hooks/needs-me-seen"
-).expanduser()
-MAX_EMIT = max(1, int(_env("NEEDS_ME_MAX_EMIT", "40")))
 # Text after one of these markers (e.g. "Source: nightly-report") is ignored when
 # fingerprinting, so re-attributing the same item does not make it "new".
 SOURCE_MARKERS = [m for m in _env("NEEDS_ME_SOURCE_MARKERS", "来源：|Source:").split("|") if m]
@@ -95,8 +90,9 @@ def fingerprint(line: str) -> str:
 
 
 def open_items() -> dict[str, str]:
+    source = Path(_env("NEEDS_ME_PATH") or Path.home() / ".claude/needs-me.md").expanduser()
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    with os.fdopen(os.open(SOURCE, flags), "rb") as stream:
+    with os.fdopen(os.open(source, flags), "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_SOURCE_BYTES:
             raise ValueError("invalid checklist source")
@@ -104,7 +100,7 @@ def open_items() -> dict[str, str]:
     if len(raw) > MAX_SOURCE_BYTES:
         raise ValueError("checklist source too large")
     items: dict[str, str] = {}
-    for line in raw.decode("utf-8").splitlines():
+    for line in raw.decode("utf-8-sig").splitlines():
         if not line.startswith("- [ ]"):
             continue
         desc = line[5:].strip()
@@ -112,6 +108,23 @@ def open_items() -> dict[str, str]:
             continue
         items[fingerprint(line)] = desc if len(desc) <= MAX_ITEM_CHARS else desc[:MAX_ITEM_CHARS] + _t("truncated")
     return items
+
+
+def _cursor_path(sid: str) -> Path | None:
+    try:
+        directory = Path(
+            _env("NEEDS_ME_SEEN_DIR") or Path.home() / ".local/state/claude-session-hooks/needs-me-seen"
+        ).expanduser()
+    except (OSError, RuntimeError):
+        return None
+    path = directory / f"{sid}.json"
+    try:
+        # Follow cursor links, but skip pipes for both reading and writing.
+        return path if stat.S_ISREG(path.stat().st_mode) else None
+    except FileNotFoundError:
+        return path
+    except OSError:
+        return None
 
 
 def _seen(path: Path) -> set[str] | None:
@@ -125,21 +138,27 @@ def _seen(path: Path) -> set[str] | None:
         ):
             return None
         return set(fingerprints)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
 
 
-def _emit(name: str, content: str) -> None:
-    print(json.dumps({"hookSpecificOutput": {
-        "hookEventName": name or "UserPromptSubmit",
-        "additionalContext": content,
-    }}, ensure_ascii=False), flush=True)
+def _emit(name: str, content: str) -> bool:
+    if sys.stdout is None:
+        return False
+    try:
+        with sys.stdout:  # include the final flush in the delivery check
+            print(json.dumps({"hookSpecificOutput": {
+                "hookEventName": name or "UserPromptSubmit",
+                "additionalContext": content,
+            }}, ensure_ascii=False))
+    except (OSError, ValueError, TypeError):
+        return False
+    return True
 
 
 def main(event: dict) -> None:
     name = str(event.get("hook_event_name") or "UserPromptSubmit")
     sid = re.sub(r"[^A-Za-z0-9_-]", "", str(event.get("session_id") or ""))[:80] or "unknown"
-    seen_path = SEEN_DIR / f"{sid}.json"
     try:
         items = open_items()
     except FileNotFoundError:
@@ -148,7 +167,8 @@ def main(event: dict) -> None:
         _emit(name, _t("unavailable"))  # exists but unreadable: never pretend it is empty
         return
 
-    seen = _seen(seen_path)
+    seen_path = _cursor_path(sid)
+    seen = _seen(seen_path) if seen_path is not None else None
     if name == "SessionStart" or seen is None:
         # Fresh pass: the cursor restarts too, so later pages are not hidden by
         # fingerprints injected before the restart.
@@ -157,23 +177,32 @@ def main(event: dict) -> None:
     else:
         base = seen
         pending = [(k, v) for k, v in items.items() if k not in seen]
-    batch = pending[:MAX_EMIT]
+    try:
+        max_emit = max(1, int(_env("NEEDS_ME_MAX_EMIT", "40")))
+    except ValueError:
+        max_emit = 40
+    batch = pending[:max_emit]
     if not batch:
         return
 
     heading = _t("heading").format(open=len(items), ret=len(batch), rem=len(pending) - len(batch), event=name)
-    _emit(name, "\n".join([heading, *[f"- [{fp}] {desc}" for fp, desc in batch], _t("rule")]))
+    content = "\n".join([heading, *[f"- [{fp}] {desc}" for fp, desc in batch], _t("rule")])
+    if not _emit(name, content):
+        return
 
     # Per-session injection cursor only. It records what the model was shown,
     # never that the user was notified.
     try:
-        SEEN_DIR.mkdir(parents=True, exist_ok=True)
+        if seen_path is None:
+            return
+        seen_dir = seen_path.parent
+        seen_dir.mkdir(parents=True, exist_ok=True)
         seen_path.write_text(json.dumps({
             "version": CURSOR_VERSION,
             "injected_fingerprints": sorted(base | {k for k, _ in batch}),
         }), encoding="utf-8")
         now = time.time()
-        for old in SEEN_DIR.glob("*.json"):
+        for old in seen_dir.glob("*.json"):
             try:
                 if now - old.stat().st_mtime > 7 * 86400:
                     old.unlink(missing_ok=True)
@@ -186,10 +215,13 @@ def main(event: dict) -> None:
 if __name__ == "__main__":
     event_name = "UserPromptSubmit"
     try:
+        sys.stdin.reconfigure(encoding="utf-8-sig")
         payload = json.loads(sys.stdin.read() or "{}")
         if not isinstance(payload, dict):
             raise ValueError("invalid event")
-        event_name = str(payload.get("hook_event_name") or event_name)
+        name = str(payload.get("hook_event_name") or event_name)
+        name.encode("utf-8")  # don't reuse a lone surrogate in the error response
+        event_name = name
         main(payload)
     except Exception:
         # Never block the prompt, and never turn an internal failure into a false empty list.

@@ -15,7 +15,9 @@ Python 3 standard library only.
 from __future__ import annotations
 
 import json
+import math
 import os
+import stat
 import sys
 import time
 from pathlib import Path
@@ -25,12 +27,6 @@ def _env(name: str, default: str = "") -> str:
     return (os.environ.get(name) or default).strip()
 
 
-STATE_DIR = Path(
-    _env("TITLE_NUDGE_STATE_DIR")
-    or Path.home() / ".local/state/claude-session-hooks/title-nudge"
-).expanduser()
-FIRST = int(_env("TITLE_NUDGE_FIRST", "2"))
-INTERVAL_S = 60 * float(_env("TITLE_NUDGE_MINUTES", "60"))
 LANG = _env("SESSION_HOOKS_LANG", "en").lower()
 
 TEXT = {
@@ -75,35 +71,53 @@ def main() -> None:
     how = how_to_rename()
     if not how:
         return
+    sys.stdin.reconfigure(encoding="utf-8-sig")
     data = json.loads(sys.stdin.read() or "{}")
     if not isinstance(data, dict):
         return
     sid = str(data.get("session_id") or "").strip()
     if not sid or "/" in sid or sid.startswith("."):
         return
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    path = STATE_DIR / f"{sid}.json"
+    state_dir = Path(
+        _env("TITLE_NUDGE_STATE_DIR")
+        or Path.home() / ".local/state/claude-session-hooks/title-nudge"
+    ).expanduser()
+    state_dir.mkdir(parents=True, exist_ok=True)
+    path = state_dir / f"{sid}.json"
     try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            return  # follow regular state files through links, but skip pipes
         state = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         state = {}
     prompts = int(state.get("prompts", 0)) + 1
     last = float(state.get("last_nudge", 0) or 0)
     now = time.time()
-    due = prompts >= FIRST and (last == 0 or now - last >= INTERVAL_S)
+    try:
+        first = int(_env("TITLE_NUDGE_FIRST", "2"))
+    except ValueError:
+        first = 2
+    try:
+        minutes = float(_env("TITLE_NUDGE_MINUTES", "60"))
+    except ValueError:
+        minutes = 60
+    if not math.isfinite(minutes):
+        minutes = 60
+    due = prompts >= first and (last == 0 or now - last >= 60 * minutes)
     path.write_text(json.dumps({"prompts": prompts, "last_nudge": now if due else last}), encoding="utf-8")
-    if due:
-        print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "UserPromptSubmit",
-            "additionalContext": _text("nudge").format(how=how),
-        }}, ensure_ascii=False), flush=True)
-    _cleanup(now)
+    if due and sys.stdout is not None:
+        with sys.stdout:  # close here so a failed flush cannot recur at interpreter shutdown
+            print(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "additionalContext": _text("nudge").format(how=how),
+            }}, ensure_ascii=False))
+    _cleanup(state_dir, now)
 
 
-def _cleanup(now: float) -> None:
+def _cleanup(state_dir: Path, now: float) -> None:
     """Forget sessions idle for a week. Best effort per file: another session may
     delete the same file concurrently, which must never affect the reminder."""
-    for old in STATE_DIR.glob("*.json"):
+    for old in state_dir.glob("*.json"):
         try:
             if now - old.stat().st_mtime > 7 * 86400:
                 old.unlink(missing_ok=True)

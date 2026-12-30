@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 LAB = Path(__file__).resolve().parents[1]
@@ -291,6 +292,189 @@ def needs_zh_text():
     env["SESSION_HOOKS_LANG"] = "zh"
     ctx = ctx_of(run("needs_me_surface.py", {"hook_event_name": "SessionStart", "session_id": "n6"}, env))
     expect("不等于用户已经获知" in ctx, ctx)
+
+
+@case
+def needs_bom_preserves_items_and_fingerprints():
+    path = Path(TMP) / "bom.md"
+    env = needs_env(path, "seen-bom")
+    event = {"hook_event_name": "SessionStart", "session_id": "bom"}
+    lines = "- [ ] First\n- [ ] Second\n  - [ ] Indented\n* [ ] Star\n"
+    path.write_text(lines, encoding="utf-8")
+    plain = run("needs_me_surface.py", event, env)
+    ctx = ctx_of(plain)
+    expect("open_count=2" in ctx and "First" in ctx and "Second" in ctx, ctx)
+    path.write_text(lines, encoding="utf-8-sig")
+    expect(run("needs_me_surface.py", event, env) == plain, "BOM changed items or fingerprints")
+    path.write_bytes(b"\xef\xbb\xbf- [ ] invalid \xff")
+    expect("SOURCE_UNAVAILABLE" in ctx_of(run("needs_me_surface.py", event, env)), "invalid UTF-8")
+
+
+@case
+def needs_limit_defaults_and_clamps():
+    path = Path(TMP) / "limits.md"
+    path.write_text("".join(f"- [ ] item {i}\n" for i in range(41)), encoding="utf-8")
+    env = needs_env(path, "seen-limits")
+    for value in ("abc", "1.5", "nan", "inf", "   ", "", "0", "-2"):
+        env["NEEDS_ME_MAX_EMIT"] = value
+        count = 1 if value in ("0", "-2") else 40
+        ctx = ctx_of(run("needs_me_surface.py", {"hook_event_name": "SessionStart"}, env))
+        expect(f"returned_count={count}; remaining_new_count={41-count}" in ctx, value)
+
+
+@case
+def title_invalid_first_defaults_to_second_prompt():
+    for i, value in enumerate(("abc", "nan", "inf", "1e999", "1.5", " ", "")):
+        env = title_env(TITLE_NUDGE_FIRST=value, TITLE_NUDGE_MINUTES="0")
+        event = {"session_id": f"first-{i}"}
+        expect(run("session_title_nudge.py", event, env) is None, value)
+        expect(run("session_title_nudge.py", event, env) is not None, value)
+
+
+@case
+def title_invalid_minutes_defaults_to_one_hour():
+    event = {"session_id": "interval"}
+    state = Path(TMP) / "interval-state"
+    state.mkdir()
+    for value in ("abc", "nan", "inf", "-inf", "1e999", " ", ""):
+        env = title_env(TITLE_NUDGE_MINUTES=value, TITLE_NUDGE_STATE_DIR=str(state))
+        for minutes in (59, 61):
+            data = {"prompts": 1, "last_nudge": time.time() - 60 * minutes}
+            (state / "interval.json").write_text(json.dumps(data), encoding="utf-8")
+            out = run("session_title_nudge.py", event, env)
+            expect((out is not None) == (minutes == 61), (value, minutes))
+
+
+@case
+def stdin_bom_matches_plain_events():
+    event = {"hook_event_name": "UserPromptSubmit", "session_id": "bom"}
+    results = []
+    for prefix, folder in (("", "plain-title"), ("\ufeff", "bom-title")):
+        env = title_env(TITLE_NUDGE_STATE_DIR=str(Path(TMP) / folder))
+        results.append([run("session_title_nudge.py", event, env, raw=prefix + json.dumps(event))
+                        for _ in range(2)])
+    expect(results[0] == results[1] and results[0][0] is None and results[0][1], results)
+
+    event = {"hook_event_name": "SessionStart", "session_id": "bom-event"}
+    env = needs_env(EXAMPLE, "seen-bom-event")
+    plain = run("needs_me_surface.py", event, env)
+    expect("event=SessionStart" in ctx_of(plain), plain)
+    expect(run("needs_me_surface.py", event, env, raw="\ufeff" + json.dumps(event)) == plain, "SessionStart")
+
+    event = {"hook_event_name": "Stop", "last_assistant_message": "Missing footer"}
+    plain = run("archive_readiness_nudge.py", event)
+    expect(plain["decision"] == "block", plain)
+    expect(run("archive_readiness_nudge.py", event, raw="\ufeff" + json.dumps(event)) == plain, "Stop")
+
+
+@case
+def archive_malformed_tasks_and_deep_json_fail_open():
+    for tasks in (1, [{"status": []}], [{"status": {}}]):
+        expect(stop("Archive check: ready", background_tasks=tasks) is None, tasks)
+    expect(run("archive_readiness_nudge.py", None, raw="[" * 2000 + "]" * 2000) is None, "deep JSON")
+
+
+@case
+def invalid_paths_and_event_name_fail_open():
+    bad = "~nonexistent-synthetic-session-hooks-user/state"
+    env = needs_env(EXAMPLE)
+    env["NEEDS_ME_SEEN_DIR"] = bad
+    expect("open_count=3" in ctx_of(run("needs_me_surface.py", {}, env)), "bad cursor path")
+    expect("SOURCE_UNAVAILABLE" in ctx_of(run("needs_me_surface.py", {}, needs_env(bad))), "bad source")
+    expect(run("session_title_nudge.py", {"session_id": "bad"}, title_env(TITLE_NUDGE_STATE_DIR=bad))
+           is None, "bad state path")
+    out = run("needs_me_surface.py", {"hook_event_name": "\ud800"}, env)
+    expect("SOURCE_UNAVAILABLE" in ctx_of(out), out)
+
+
+@case
+def closed_stdout_fd_exits_zero():
+    if os.name != "posix":
+        return
+    for hook, event, settings in (
+        ("archive_readiness_nudge.py", {"last_assistant_message": "Missing footer"}, {}),
+        ("session_title_nudge.py", {"session_id": "no-fd"}, title_env(TITLE_NUDGE_FIRST="1")),
+        ("needs_me_surface.py", {"session_id": "no-fd", "hook_event_name": "SessionStart"},
+         needs_env(EXAMPLE, "no-fd-seen")),
+    ):
+        proc = subprocess.run([sys.executable, str(HOOKS / hook)], env={"HOME": TMP, **settings},
+                              input=json.dumps(event).encode(), preexec_fn=lambda: os.close(1),
+                              stderr=subprocess.PIPE, timeout=20)
+        expect(proc.returncode == 0 and not proc.stderr, (hook, proc.returncode, proc.stderr))
+    expect(not (Path(TMP) / "no-fd-seen" / "no-fd.json").exists(), "undelivered items marked seen")
+
+
+@case
+def title_follows_regular_state_link():
+    state = Path(TMP) / "linked-title"
+    state.mkdir()
+    target = state / "target"
+    target.write_text('{"prompts": 1}', encoding="utf-8")
+    link = state / "linked.json"
+    link.symlink_to(target)
+    env = title_env(TITLE_NUDGE_STATE_DIR=str(state))
+    out = run("session_title_nudge.py", {"session_id": "linked"}, env)
+    expect("Session title check" in ctx_of(out), out)
+    data = json.loads(target.read_text(encoding="utf-8"))
+    expect(link.is_symlink() and data["prompts"] == 2 and data["last_nudge"] > 0, data)
+
+
+@case
+def needs_dedupes_through_cursor_link():
+    state = Path(TMP) / "linked-seen"
+    state.mkdir()
+    target = state / "target"
+    target.write_text("{}", encoding="utf-8")
+    link = state / "linked.json"
+    link.symlink_to(target)
+    env = needs_env(EXAMPLE, "linked-seen")
+    event = {"session_id": "linked", "hook_event_name": "UserPromptSubmit"}
+    expect("returned_count=3" in ctx_of(run("needs_me_surface.py", event, env)), "initial batch")
+    data = json.loads(target.read_text(encoding="utf-8"))
+    expect(link.is_symlink() and len(data["injected_fingerprints"]) == 3, data)
+    expect(run("needs_me_surface.py", event, env) is None, "linked cursor repeated items")
+
+
+@case
+def archive_checks_only_complete_events_within_limit():
+    raw = json.dumps({"last_assistant_message": "Missing footer"}).ljust(262144)
+    for prefix in ("", "\ufeff"):
+        out = run("archive_readiness_nudge.py", None, raw=prefix + raw)
+        expect(out["decision"] == "block", out)
+        expect(run("archive_readiness_nudge.py", None, raw=prefix + raw + "!") is None, "oversized event")
+
+
+@case
+def state_pipes_do_not_block_hooks():
+    if not hasattr(os, "mkfifo"):
+        return
+    state = Path(TMP) / "pipe-state"
+    state.mkdir()
+    os.mkfifo(state / "pipe.json")
+    (state / "linked.json").symlink_to(state / "pipe.json")
+    for sid in ("pipe", "linked"):
+        event = {"session_id": sid}
+        expect(run("session_title_nudge.py", event, title_env(TITLE_NUDGE_STATE_DIR=str(state))) is None, sid)
+        out = run("needs_me_surface.py", event, needs_env(EXAMPLE, "pipe-state"))
+        expect("open_count=3" in ctx_of(out), out)
+
+
+@case
+def closed_output_pipe_exits_zero():
+    event = {"session_id": "closed", "last_assistant_message": "Missing footer"}
+    for hook, settings in (
+        ("archive_readiness_nudge.py", {"ARCHIVE_CHECK_DISABLED": "0"}),
+        ("session_title_nudge.py", title_env(TITLE_NUDGE_FIRST="1", TITLE_NUDGE_DISABLED="0")),
+        ("needs_me_surface.py", needs_env(EXAMPLE, "closed-seen")),
+    ):
+        env = {"HOME": TMP, **settings}
+        with subprocess.Popen([sys.executable, str(HOOKS / hook)], env=env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            proc.stdout.close()
+            proc.stdin.write(json.dumps(event).encode())
+            proc.stdin.close()
+            expect(proc.wait(timeout=20) == 0, hook)
+    expect(not (Path(TMP) / "closed-seen" / "closed.json").exists(), "undelivered items marked seen")
 
 
 def main():
