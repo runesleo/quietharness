@@ -50,6 +50,26 @@ python3 tests/run.py
 # ATTENTION_INBOX_TEST_OK
 ```
 
+## JSON output and invalid input
+
+Add `--json` before or after the path to print one UTF-8 JSON object to stdout.
+
+```bash
+python3 scripts/inbox.py check --json fixtures/decision-required.json
+python3 scripts/inbox.py render fixtures/risk-alert.json --json
+python3 scripts/inbox.py batch --json fixtures/events.jsonl
+```
+
+`check` returns a validation status. A successful `render` includes the outcome, reason, event ID, task reference, and any applicable gate ID or severity. `batch` returns a status (`ok` or `invalid`), line-numbered results, and counts by outcome and invalid event. Duplicates count as `SUPPRESS`.
+
+Invalid input exits 1 in either mode. Text mode prints `ATTENTION_EVENT_INVALID <reason>` and JSON mode includes an `errors` array.
+
+`batch` reads JSONL one line at a time, including from `/dev/stdin`. It skips blank lines and flushes each text result immediately. With `--json`, it streams the `results` array and finishes the object with counts and status.
+
+- Malformed JSON or an invalid event produces `ATTENTION_EVENT_INVALID line=N <reason>` (lines start at 1). In JSON, the corresponding entry in `results` contains `line` and `errors`. Processing continues.
+- A read failure or invalid UTF-8 stops the batch with `ATTENTION_EVENT_INVALID read` or `ATTENTION_EVENT_INVALID utf8`. JSON reports the reason in the top-level `errors` array. Both modes retain earlier results.
+- `counts.invalid` counts each invalid line once, plus one for a file error. If the file cannot be opened, `results` is empty and `counts.invalid` is 1.
+
 ## Core rule
 
 `waiting_for_user`, `blocked`, or similar internal statuses are not proof that a user decision exists.
