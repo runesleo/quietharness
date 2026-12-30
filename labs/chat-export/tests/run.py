@@ -4,7 +4,9 @@ import base64
 import contextlib
 import io
 import json
+import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -172,9 +174,98 @@ def test_grok(tmp):
     expect("Question" in text and "Answer" in text and KEY not in text, "grok: both sides exported, key redacted")
 
 
+def test_export_all(tmp):
+    script = Path(__file__).resolve().parents[1] / "scripts/export_all.py"
+    home = tmp / "home"
+    default = home / ".local/share/chat-export"
+    root = tmp / "custom root"
+    sources = ("claude", "codex", "cursor", "grok")
+    fixture = home / ".claude/projects/demo/synthetic.jsonl"
+    jsonl(fixture, [
+        {"type": "user", "message": {"content": "Synthetic question"}},
+        {"type": "assistant", "message": {"content": "Synthetic answer"}},
+    ])
+
+    def invoke(*args, code=0):
+        proc = subprocess.run([sys.executable, str(script), *args], cwd=tmp,
+                              env=dict(os.environ, HOME=str(home)), capture_output=True, text=True)
+        expect(proc.returncode == code, f"{args}: exit {proc.returncode}, {proc.stderr}")
+        return proc
+
+    def snapshot():
+        return {p: p.stat().st_mtime_ns for p in tmp.rglob("*")}
+
+    before = snapshot()
+    for flag in ("-h", "--help"):
+        help_text = invoke(flag).stdout
+        expect("usage:" in help_text and "--dest ROOT" in help_text, "missing wrapper help")
+        expect(snapshot() == before, "help wrote files")
+    for args in [("--unknown",), ("--dry-runn",), ("--dry",), ("--dest",),
+                 ("--dest", ""), ("--dest", str(fixture)), ("--full=no",)]:
+        proc = invoke(*args, code=2)
+        expect("error:" in proc.stderr and not proc.stdout, f"{args}: expected usage error")
+        expect(snapshot() == before, f"{args}: invalid arguments wrote files")
+
+    lines = invoke("--dry-run").stdout.splitlines()
+    expect(len(lines) == 4 and all(line.endswith("(dry run)") for line in lines),
+           "dry run must reach every exporter")
+    report = json.loads(invoke("--dry-run", "--json").stdout)
+    expect(report == {"dry_run": True, "full": False, "dest": str(default),
+                      "sources": {name: {"summary": line, "exit_code": 0}
+                                  for name, line in zip(sources, lines)}}, "dry run JSON mismatch")
+    expect(not default.exists(), "dry run created export directory")
+
+    external = tmp / "external"
+    external.mkdir()
+    external.chmod(0o755)
+    for link in [root, *(root / source for source in sources)]:
+        link.parent.mkdir(exist_ok=True)
+        link.symlink_to(external, target_is_directory=True)
+        before = snapshot()
+        proc = invoke("--dest", str(root), code=2)
+        expect("symlink" in proc.stderr and not proc.stdout, f"expected rejection of {link}")
+        expect(snapshot() == before and not any(external.iterdir()), "symlink check came too late")
+        expect(external.stat().st_mode & 0o777 == 0o755, "symlink target permissions changed")
+        link.unlink()
+
+    report = json.loads(invoke("--dest", "~/out", "--json").stdout)
+    expect(report["dest"] == str(home / "out") and not (tmp / "~").exists(), "tilde not expanded")
+    expect("Synthetic question" in only_md(home / "out/claude"), "missing export under HOME")
+
+    lines = invoke("--dest", str(root)).stdout.splitlines()
+    expect("Synthetic question" in only_md(root / "claude"), "missing synthetic chat")
+    for source in sources:
+        expect((root / source / ".watermark.json").is_file(), f"missing {source} watermark")
+    expect("claude: 0 written" in invoke("--dest", str(root)).stdout, "watermark ignored")
+    report = json.loads(invoke("--dest", str(root), "--full", "--json").stdout)
+    expect(report["dest"] == str(root) and report["full"] and not report["dry_run"], "wrong JSON flags")
+    expect([report["sources"][name]["summary"] for name in sources] == lines,
+           "full export must process unchanged chats and reproduce text summaries")
+    expect(not default.exists(), "custom destination wrote to default")
+
+    expect(invoke().stdout.splitlines() == [line.replace(str(root), str(default)) for line in lines],
+           "default text output or layout changed")
+    store = home / ".cursor/chats/synthetic/demo/store.db"
+    store.parent.mkdir(parents=True)
+    store.write_bytes(b"synthetic corrupt database")
+    partial = invoke("--dry-run", "--json")
+    cursor = json.loads(partial.stdout)["sources"]["cursor"]
+    expect(cursor["exit_code"] == 0 and "cli read error demo" in partial.stderr
+           and cursor["stderr"] == partial.stderr, "missing Cursor CLI warning")
+
+    (root / "cursor/.watermark.json").unlink()
+    (root / "cursor/.watermark.json").mkdir()
+    failed = invoke("--dest", str(root), "--json", code=1)
+    cursor = json.loads(failed.stdout)["sources"]["cursor"]
+    expect(cursor["exit_code"] != 0 and cursor["error"] and "cursor" in failed.stderr,
+           "export failure must be reported")
+    failed = invoke("--dest", str(root), code=1)
+    expect("cursor: " in failed.stderr and "grok:" in failed.stdout, "must report failure and continue")
+
+
 def main():
     for test in (test_redaction, test_claude, test_codex_rollout_keeps_final_answer, test_codex_thread_history,
-                 test_cursor_app, test_grok):
+                 test_cursor_app, test_grok, test_export_all):
         with tempfile.TemporaryDirectory() as tmp:
             test(Path(tmp))
     print("CHAT_EXPORT_TEST_OK")
