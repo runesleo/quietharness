@@ -16,7 +16,7 @@ It is deliberately **not** a task database, scheduler, queue, router, or new con
 
 ## 10-minute first success
 
-Requirements: Python 3 only.
+Requires Python 3.9+ (standard library only).
 
 From `labs/attention-inbox`:
 
@@ -50,9 +50,44 @@ python3 tests/run.py
 # ATTENTION_INBOX_TEST_OK
 ```
 
+## Attention briefing with `digest`
+
+Run from `labs/attention-inbox`. Tasks and timestamps below are synthetic.
+
+```bash
+python3 scripts/inbox.py digest fixtures/events.jsonl
+python3 scripts/inbox.py digest fixtures/events.jsonl --format markdown --include-suppressed
+python3 scripts/inbox.py digest - --min-severity high --json < fixtures/events.jsonl
+```
+
+`digest` reads a JSONL file, `-`, or `/dev/stdin` and renders a prioritized human briefing: `ACTION_REQUIRED` first, then `RISK_ALERT`, each sorted by severity (`critical` → `low`), timestamp, and input order. When nothing actionable or risky remains and input has no errors, it prints `All clear`.
+
+- `--min-severity` accepts `low` (default), `medium`, `high`, or `critical`. Events are validated, deduplicated, and classified with the same rules as `batch` before severity filtering. Suppressed reasons are always summarized; pass `--include-suppressed` to list individual suppressed items.
+- `--json` is an alias for `--format json`. It prints one UTF-8 JSON object containing `status`, `counts` (including `filtered_out`), `suppressed_by_reason`, `action_required`, `risk_alerts`, `suppressed`, and `invalid`.
+- Invalid lines keep their 1-based line numbers; read or UTF-8 failures are recorded in top-level `errors`. Any error preserves earlier results and exits 1.
+
+## Built-in adapters with `adapt`
+
+`adapt` reads an existing checklist or OPC task artifact and emits schema-valid `AttentionEvent` JSONL to stdout, ready to pipe into `batch` or `digest`. Use `set -o pipefail` in Bash so upstream adapter errors are not masked by the downstream reader.
+
+```bash
+set -o pipefail
+python3 scripts/inbox.py adapt --from needs-me ../session-hooks/examples/needs-me.example.md \
+  | python3 scripts/inbox.py digest - --format markdown
+
+company=../opc-company/examples/synthetic-company
+python3 scripts/inbox.py adapt --from opc "$company" | python3 scripts/inbox.py batch /dev/stdin
+python3 scripts/inbox.py adapt --from opc "$company/tasks/product-release.json" \
+  | python3 scripts/inbox.py digest - --include-suppressed
+```
+
+- `--from needs-me`: converts unchecked `- [ ]` checklist items into `decision_required` events (default owner `human`, source from trailing `Source:` / `来源：` marker or `needs-me`, evidence limited to basename and line number). Pass `--include-completed` to also emit checked `- [x]` items as `completion` events.
+- `--from opc`: accepts a single task JSON file or a company directory containing `tasks/*.json` (sorted by filename). Tasks with a concrete `decision_gate` or `hard_gates_pending` emit `decision_required` events for every distinct pending gate; other tasks map by normalized status to `blocked`, `failure`, `completion`, or `info`.
+- Both adapters support `--owner`, `--source`, and `--severity` overrides, sanitize control characters and path prefixes, and report invalid or unreadable input cleanly on stderr with exit code 1.
+
 ## JSON output and invalid input
 
-Add `--json` before or after the path to print one UTF-8 JSON object to stdout.
+For `check`, `render`, and `batch`, add `--json` before or after the path to print one UTF-8 JSON object to stdout.
 
 ```bash
 python3 scripts/inbox.py check --json fixtures/decision-required.json
