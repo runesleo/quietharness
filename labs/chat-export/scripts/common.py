@@ -95,8 +95,8 @@ class Watermark:
     def __init__(self, dest, full=False):
         self.path = dest / ".watermark.json"
         try:
-            self.state = {} if full else json.loads(self.path.read_text())
-        except (OSError, json.JSONDecodeError):
+            self.state = {} if full else json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             self.state = {}
 
     def unchanged(self, key, sig):
@@ -107,7 +107,9 @@ class Watermark:
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.state, indent=0))
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(json.dumps(self.state, indent=0), encoding="utf-8")
+        tmp.replace(self.path)
         # Tighten directories left world-readable by an earlier run; new ones already get 0700 from the umask.
         # Only the export dir itself and the default root; never a parent the user pointed --dest into.
         self.path.parent.chmod(0o700)
