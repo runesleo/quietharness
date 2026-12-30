@@ -295,6 +295,8 @@ These checks prove that installation and repository contracts are repeatable; th
 
 ## Roadmap
 
+Verify independent completion and recovery before checking reuse after one week. Turn recurring failures into reversible rule changes measured against a baseline.
+
 Help a first-time user complete one task safely without a walkthrough from the author.
 
 ### Now
