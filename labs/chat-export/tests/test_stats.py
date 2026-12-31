@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import types
 from pathlib import Path
 from unittest import mock
 
@@ -169,7 +170,7 @@ def test_stats(tmp_path):
 
     def in_process(*args, code=0):
         output = io.BytesIO()
-        with contextlib.redirect_stdout(mock.Mock(buffer=output)), contextlib.redirect_stderr(io.StringIO()):
+        with contextlib.redirect_stdout(types.SimpleNamespace(buffer=output, fileno=lambda: 1, flush=lambda: None)), contextlib.redirect_stderr(io.StringIO()):
             try:
                 result = stats.main(["--json", *map(str, args)])
             except SystemExit as error:
