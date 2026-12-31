@@ -21,6 +21,7 @@ import export_cursor  # noqa: E402
 import export_grok  # noqa: E402
 import search  # noqa: E402
 from test_dossier import test_cleaner, test_dossier  # noqa: E402
+from test_stats import test_stats  # noqa: E402
 
 KEY = "sk-" + "a" * 30
 
@@ -511,7 +512,7 @@ def main():
     for test in (test_redaction, test_claude, test_codex_rollout_keeps_final_answer, test_codex_thread_history,
                  test_cursor_app, test_grok, test_export_all, test_search_roundtrip, test_search,
                  test_search_turns, test_search_dates, test_search_entries, test_search_output,
-                 test_cleaner, test_dossier):
+                 test_cleaner, test_dossier, test_stats):
         with tempfile.TemporaryDirectory() as tmp:
             test(Path(tmp).resolve())
     print("CHAT_EXPORT_TEST_OK")
