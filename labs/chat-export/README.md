@@ -100,6 +100,24 @@ python3 scripts/stats.py demo-archive --format csv --out demo-stats.csv
 - CSV 以 `section` 区分行。`total` 用 `name,value` 记录总量、日期范围和 `warnings.*`。`source` 按来源列出 `source,sessions,messages,user_messages,assistant_messages,words,chars,earliest,latest`。`timeline` 使用 `period,sessions,messages,words`。`top` 包含 `rank,session_id,source,timestamp`、消息数及双方分项、词数、字符数和可选的 `title,path`。无关列留空，可能触发公式的文本前加单引号。
 - 默认写到标准输出。`--out FILE` 只能在输入目录及直接传入文件的父目录所覆盖的目录树之外新建文件。父目录须已存在，路径各级均不能是符号链接。此操作依赖 POSIX 目录描述符和硬链接语义（macOS/Linux）。先在同一目录写入权限为 0600 的临时文件，再原子创建目标硬链接并移除临时名称。已有或同时创建的目标均不会被覆盖。成功时标准输出为空。
 
+## 只读归档审计（audit）
+
+`scripts/audit.py` 默认检查导出目录，也可混合传入目录和单个 Markdown 文件。以下路径和日期均为合成示例。
+
+```bash
+python3 scripts/audit.py
+python3 scripts/audit.py demo-archive extra.md --source cursor --since 2030-01-01 --check-pii --include-paths
+python3 scripts/audit.py demo-archive --checks integrity,duplicates --format markdown
+python3 scripts/audit.py demo-archive --json --fail-on secret --out demo-audit.json
+```
+
+- 默认检查文件头和正文中的疑似凭证（`secrets`）、编码、元数据与轮次异常（`integrity`）及重复会话（`duplicates`）。用可重复的 `--checks` 选择子集，或用 `--check-pii` 追加邮箱和用户主目录检查（`pii`）。来源和 UTC 时间筛选沿用 stats 规则。查损坏的文件时建议不加筛选，以免缺失字段导致漏查。
+- Bearer 后的值须含至少 20 个令牌字符或符合 JWT 格式，可带引号。通用长 Base64 检查忽略首尾匹配的公钥（PUBLIC KEY、RSA、EC、OPENSSH）和 CERTIFICATE 块，仍检查私钥和块外的长串。主目录检查识别本地用户路径和 `~/`，跳过网址中的路径。
+- 单个文件上限为 32 MiB。超限文件在来源和日期筛选前跳过，计入 `files_scanned`，不计入 `files_audited`。启用 `integrity` 时报告 `oversized_file` 错误。合法文件头缺少 `turns` 时警告 `missing_turns`。代码围栏外单独成行的角色标记重复或错位时警告 `role_order`。
+- `duplicate_session` 按来源和会话 ID 分组。`duplicate_content` 只比较完整的非空对话，排除残缺、轮次被跳过、编号或角色顺序异常、声明轮数与解析结果不符的会话。仅前几轮相同不会判为全文重复。统一换行并去掉消息首尾空白后，按轮次和角色增量计算 SHA-256，标出组内每个文件。硬链接只读一次。脚本不会修改或删除归档。
+- 默认纯文本，也支持 `--format markdown` 和 `--json`。报告按类别计数，凭证和个人信息只标行号，不输出匹配值、消息或会话 ID。按扫描根编号和相对路径定位，默认遮盖目录名，`--include-paths` 显示相对目录。直接输入文件只显示文件名。可疑路径整体遮盖，用路径指纹区分。规则可能漏报或误报，文件名也可能涉及隐私，请保管好报告。
+- 遍历跳过并统计符号链接。`--out` 沿用 stats 的 POSIX 安全写入规则，只能在所有输入树之外新建 0600 文件。默认 `--fail-on none` 审计成功返回 0。`secret` 遇到凭证、`error` 遇到错误、`warn` 遇到警告或错误时，输出报告后返回 1。无效参数、无法读取显式输入或无法安全写入时返回 2。
+
 ## 支持的来源
 
 | 来源 | 读取位置（默认） | 单独运行 |
@@ -160,4 +178,6 @@ Use `python3 scripts/dossier.py deploy rollback --mask-pii` to print a Markdown 
 
 Use `python3 scripts/stats.py [PATH ...]` to summarize exported directories or Markdown files without printing message bodies. Filter by source or inclusive UTC dates, group by day, ISO week or month, and choose text, Markdown, JSON or CSV. Use `--top 0` to omit rankings or `--no-titles` to hide titles. Relative paths are opt-in with `--include-paths`. Malformed headers are skipped. JSON filters expose only `source_count` for source selectors. Sources with identical redacted labels stay separate, with numbered suffixes in original source order. Metadata masking covers common credentials, email addresses and absolute paths on a best-effort basis. Combining marks continue a word. Classification of newer characters can vary with Python’s Unicode database.
 
-`--out` requires POSIX directory descriptors and atomic hard-link creation (macOS/Linux). Choose an existing parent outside every input directory tree and every tree rooted at a direct input file’s parent. No path component may be a symlink. The report is published with mode 0600 and never overwrites an existing or concurrently created entry.
+Use `python3 scripts/audit.py [PATH ...]` to check credentials, transcript integrity and duplicate session IDs or content. Content duplicates require complete, nonempty transcripts with no skipped turns. Session ID matches are independent. Integrity checks warn about missing `turns` and unexpected standalone role markers outside code fences. Files over 32 MiB are skipped before filtering and reported as integrity errors. Bearer values require at least 20 token characters or JWT syntax. The generic blob check ignores complete public key and certificate PEM blocks. Add `--check-pii` for emails and local home paths, including `~/`. Findings omit matched values and message bodies. Directory names are masked unless you pass `--include-paths`. Review filenames before sharing. Use `--json --fail-on secret` to return 1 on suspected credentials. The default returns 0 after a successful audit.
+
+For stats and audit, `--out` requires POSIX directory descriptors and atomic hard-link creation (macOS/Linux). Choose an existing parent outside every input directory tree and every tree rooted at a direct input file’s parent. No path component may be a symlink. The report is published with mode 0600 and never overwrites an existing or concurrently created entry.

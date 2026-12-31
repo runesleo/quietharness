@@ -123,12 +123,14 @@ def open_directory(path):
         os.close(fd)
 
 
-def candidates(directory, relative, warnings, protected):
+def candidates(directory, relative, warnings, protected, on_error=None):
     try:
         with os.scandir(directory) as entries:
             ordered = sorted(entries, key=lambda entry: entry.name)
     except OSError:
         warnings["unreadable_directories"] += 1
+        if on_error:
+            on_error(relative, "unreadable_directories")
         return
     for entry in ordered:
         path = relative / entry.name
@@ -140,17 +142,21 @@ def candidates(directory, relative, warnings, protected):
                     child = os.open(entry.name, DIR_FLAGS, dir_fd=directory)
                 except OSError:
                     warnings["unreadable_directories"] += 1
+                    if on_error:
+                        on_error(path, "unreadable_directories")
                     continue
                 try:
                     # A bind mount can expose a subtree without its usual ancestors.
                     protected.add(identity(os.fstat(child)))
-                    yield from candidates(child, path, warnings, protected)
+                    yield from candidates(child, path, warnings, protected, on_error)
                 finally:
                     os.close(child)
             elif entry.name.lower().endswith(".md") and entry.is_file(follow_symlinks=False):
                 yield directory, path
         except OSError:
             warnings["unreadable_entries"] += 1
+            if on_error:
+                on_error(path, "unreadable_entries")
 
 
 def archive_inputs(args, warnings):

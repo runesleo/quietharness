@@ -82,6 +82,19 @@ def parse_markdown(text, warnings=None):
             title.encode("utf-8")  # Reject unpaired surrogates before printing.
             meta["title"] = title
 
+    turns, number = parse_turns(body)
+    if not turns and (number or declared != "0"):
+        raise ValueError("no complete chat turns")
+    if len(turns) != number or (declared is not None and declared != str(number)):
+        if warnings is not None:
+            warnings["incomplete_sessions"] += 1
+    meta["turns"] = len(turns)
+    meta["skipped_turns"] = sum(t["skipped"] for t in turns)
+    return meta, turns
+
+
+def parse_turns(body):
+    """Recover complete blocks and count sequential headings even in broken sessions."""
     lines = body.split("\n")
     turns = []
     number = 0
@@ -107,14 +120,7 @@ def parse_markdown(text, warnings=None):
             assistant = i + 1
     if assistant is not None:
         turns[-1]["assistant"] = "\n".join(lines[assistant:]).strip()
-    if not turns and (number or declared != "0"):
-        raise ValueError("no complete chat turns")
-    if len(turns) != number or (declared is not None and declared != str(number)):
-        if warnings is not None:
-            warnings["incomplete_sessions"] += 1
-    meta["turns"] = len(turns)
-    meta["skipped_turns"] = sum(t["skipped"] for t in turns)
-    return meta, turns
+    return turns, number
 
 
 def archive_files(root, warnings):
