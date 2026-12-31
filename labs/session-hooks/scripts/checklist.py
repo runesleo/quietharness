@@ -61,6 +61,11 @@ def wants_json(argv):
 
 
 class Parser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        if sys.version_info >= (3, 14):
+            kwargs.setdefault("color", False)
+        super().__init__(*args, **kwargs)
+
     def _print_message(self, message, file=None):
         if message:
             deliver(file, message)
@@ -74,7 +79,7 @@ class Parser(argparse.ArgumentParser):
 
 def arguments():
     # Suppress defaults on subparsers so options before the command survive.
-    common = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
+    common = Parser(add_help=False, argument_default=argparse.SUPPRESS)
     common.add_argument("--checklist", metavar="PATH", help="override NEEDS_ME_PATH")
     common.add_argument("--source-markers", metavar="SPEC", help="pipe-separated markers (default 来源：|Source:)")
     mode = common.add_mutually_exclusive_group()
