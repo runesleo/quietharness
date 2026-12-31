@@ -165,6 +165,16 @@ def reject_constant(value):
     raise ValueError(value)
 
 
+def is_duplicate(event, seen):
+    revision = event["source_revision"]
+    if isinstance(revision, Decimal):
+        revision = int(revision)
+    identity = (event["dedupe_key"], str(revision))
+    duplicate = identity in seen
+    seen.add(identity)
+    return duplicate
+
+
 def process_event(raw, check=False, seen=None, include_event=False):
     try:
         event = json.loads(raw, parse_float=Decimal, parse_constant=reject_constant)
@@ -178,14 +188,7 @@ def process_event(raw, check=False, seen=None, include_event=False):
         return {"status": INVALID, "errors": errors}
     if check:
         return {"status": VALID}
-    duplicate = False
-    if seen is not None:
-        revision = event["source_revision"]
-        if isinstance(revision, Decimal):
-            revision = int(revision)
-        identity = (event["dedupe_key"], str(revision))
-        duplicate = identity in seen
-        seen.add(identity)
+    duplicate = seen is not None and is_duplicate(event, seen)
     result = event_result(event, duplicate)
     if include_event:
         result["event"] = event
@@ -677,15 +680,18 @@ def load_policy(path, parser):
     return policy
 
 
+def zone_minutes(zone):
+    if zone in ("UTC", "Z"):
+        return 0
+    digits = zone[1:].replace(":", "").ljust(4, "0")
+    offset = int(digits[:2]) * 60 + int(digits[2:])
+    return offset if zone[0] == "+" else -offset
+
+
 def in_quiet_hours(quiet, now):
     if not quiet:
         return False
-    zone = quiet.get("timezone", "UTC")
-    minutes = now.hour * 60 + now.minute
-    if zone not in ("UTC", "Z"):
-        digits = zone[1:].replace(":", "").ljust(4, "0")
-        offset = int(digits[:2]) * 60 + int(digits[2:])
-        minutes += offset if zone[0] == "+" else -offset
+    minutes = now.hour * 60 + now.minute + zone_minutes(quiet.get("timezone", "UTC"))
     # Only the local clock matters, even near the limits of the calendar.
     clock = f"{minutes // 60 % 24:02}:{minutes % 60:02}"
     start, end = quiet["start"], quiet["end"]
@@ -732,30 +738,52 @@ def triage_priority(item):
             instant is None, instant, item["dedupe_key"], item["event_id"])
 
 
-def triage_results(path, seen):
+STDIN_PATHS = ("-", "/dev/stdin")
+STATS_LINE_LIMIT = 1024 * 1024
+
+
+def triage_results(path, line_limit=None):
     number = 0
     try:
-        with (nullcontext(sys.stdin.buffer) if path == "-" else open(path, "rb")) as stream:
-            for number, raw in enumerate(stream, 1):
+        if path in STDIN_PATHS:
+            buffer = getattr(sys.stdin, "buffer", None)
+            if buffer is None or buffer.closed:
+                yield {"line": 1, "errors": ["read"]}
+                return
+            reader = nullcontext(buffer)
+        else:
+            reader = open(path, "rb")
+        with reader as stream:
+            # Allow a full payload plus CRLF. Leave triage's line size unrestricted.
+            size = line_limit + 2 if line_limit is not None else -1
+            while raw := stream.readline(size):
+                number += 1
+                ending = 2 if raw.endswith(b"\r\n") else int(raw.endswith(b"\n"))
+                if line_limit is not None and len(raw) - ending > line_limit:
+                    while raw and not raw.endswith(b"\n"):
+                        raw = stream.readline(size)
+                    yield {"line": number, "errors": ["line_too_long"]}
+                    continue
                 try:
                     line = raw.decode("utf-8")
                 except UnicodeDecodeError:
                     yield {"line": number, "errors": ["utf8"]}
                     continue
                 if line.strip():
-                    yield {"line": number, **process_event(line, seen=seen, include_event=True)}
+                    yield {"line": number, **process_event(line, include_event=True)}
     except OSError:
         yield {"line": number + 1, "errors": ["read"]}
 
 
-def read_triage_inputs(paths, report):
+def read_triage_inputs(paths, report, include=None, on_suppressed=None, line_limit=None):
+    suppress = on_suppressed or report["suppressed"].append
     seen = set()
     active = {}
     for raw_path in paths:
         path = os.fsencode(raw_path).decode("utf-8", errors="backslashreplace")
         stats = dict(input=path, raw_events=0, valid_events=0, duplicates=0, invalid=0)
         report["by_input"].append(stats)
-        for result in triage_results(raw_path, seen):
+        for result in triage_results(raw_path, line_limit):
             stats["raw_events"] += 1
             if "errors" in result:
                 report["status"] = "invalid"
@@ -770,6 +798,10 @@ def read_triage_inputs(paths, report):
                 continue
             stats["valid_events"] += 1
             event = result["event"]
+            if include is not None and not include(event):
+                continue
+            if is_duplicate(event, seen):
+                result.update(event_result(event, duplicate=True))
             source = event["source"]
             if source not in report["by_source"]:
                 report["by_source"][source] = dict.fromkeys(("valid_events",) + BUCKETS, 0)
@@ -778,34 +810,36 @@ def read_triage_inputs(paths, report):
                         reason=result["reason"], gate_id=event.get("decision", {}).get("gate_id", ""))
             if result["reason"] == "duplicate":
                 stats["duplicates"] += 1
-                report["suppressed"].append(item)
+                suppress(item)
                 continue
             key = item["dedupe_key"]
             if key in active:
                 previous = active.pop(key)
                 previous["reason"] = "superseded"
-                report["suppressed"].append(previous)
+                suppress(previous)
             if item["outcome"] == "SUPPRESS":
-                report["suppressed"].append(item)
+                suppress(item)
             else:
                 active[key] = item
     return active
 
 
-def collect_triage(args, policy, now):
+def input_report():
+    return dict(status="ok", by_input=[], by_source={}, invalid=[], errors=[], suppressed=[])
+
+
+def apply_policy(report, active, policy, now, override):
     quiet = policy.get("quiet_hours")
-    limit = args.max_interrupts if args.max_interrupts is not None else policy.get("max_interrupts")
-    report = dict(status="ok", now=now.isoformat(), policy=policy.get("policy_name", "default"),
+    limit = override if override is not None else policy.get("max_interrupts")
+    report.update(now=now.isoformat(), policy=policy.get("policy_name", "default"),
                   quiet_hours_active=in_quiet_hours(quiet, now), max_interrupts=limit,
-                  by_input=[], by_source={}, expired_mutes=[], invalid=[], errors=[])
-    report.update({name: [] for name in BUCKETS})
+                  expired_mutes=[], interrupt=[], defer=[], muted=[])
     mutes = []
     for mute in policy.get("mutes", []):
         if "until" in mute and now >= utc_time(mute["until"]):
             report["expired_mutes"].append(mute)
         else:
             mutes.append(mute)
-    active = read_triage_inputs(args.inputs, report)
     for item in active.values():
         bucket = route_item(item, mutes, policy.get("rules", []), quiet if report["quiet_hours_active"] else None)
         report[bucket].append(item)
@@ -817,6 +851,12 @@ def collect_triage(args, policy, now):
             item["reason"] = "interruption_budget_exceeded"
             report["defer"].append(item)
         del interrupts[limit:]
+
+
+def collect_triage(args, policy, now):
+    report = input_report()
+    active = read_triage_inputs(args.inputs, report)
+    apply_policy(report, active, policy, now, args.max_interrupts)
     counts = dict(inputs=len(args.inputs), active_keys=len(active), expired_mutes=len(report["expired_mutes"]))
     for field in ("raw_events", "valid_events", "duplicates", "invalid"):
         counts[field] = sum(stats[field] for stats in report["by_input"])
@@ -828,7 +868,7 @@ def collect_triage(args, policy, now):
             report["by_source"][item["source"]][bucket] += 1
     report["counts"] = counts
     valid = counts["valid_events"]
-    report["noise_reduction_pct"] = round(100 * (valid - len(interrupts)) / valid, 1) if valid else 0.0
+    report["noise_reduction_pct"] = percentage(valid - counts["interrupt"], valid)
     return report
 
 
@@ -866,11 +906,18 @@ def print_triage(report, markdown, include_suppressed):
             print("- " + display(issue["input"]) + " " + format_result(issue))
 
 
+def validate_stdin(args, parser):
+    count = sum(path in STDIN_PATHS for path in args.inputs)
+    if count > 1:
+        parser.error("only one input may read stdin")
+    if count and args.policy == Path("/dev/stdin"):
+        parser.error("--policy and event inputs cannot share stdin")
+
+
 def triage(args, parser):
     if len(set(args.format)) > 1:
         parser.error("conflicting --format values")
-    if args.inputs.count("-") > 1:
-        parser.error("only one input may read stdin")
+    validate_stdin(args, parser)
     output, now = report_options(args, parser)
     report = collect_triage(args, load_policy(args.policy, parser), now)
     if output == "json":
@@ -886,18 +933,262 @@ def positive_integer(value):
     return int(value)
 
 
-def add_triage_parser(sub):
-    review = sub.add_parser("triage", help="combine JSONL streams and apply a read-only inbox policy",
-                            allow_abbrev=False)
-    review.add_argument("inputs", nargs="+", help="JSONL paths in order, at most one - for stdin")
+def add_review_options(review):
+    review.add_argument("inputs", nargs="+", help="JSONL paths in order, at most one - or /dev/stdin for stdin")
     review.add_argument("--policy", type=Path, metavar="FILE")
     review.add_argument("--now", metavar="ISO", help="reference time (default: current UTC)")
     review.add_argument("--max-interrupts", type=positive_integer, metavar="N")
     review.add_argument("--format", action="append", default=[], choices=("text", "markdown", "json"))
     review.add_argument("--json", action="store_true", help="alias for --format json")
+
+
+def add_triage_parser(sub):
+    review = sub.add_parser("triage", help="combine JSONL streams and apply a read-only inbox policy",
+                            allow_abbrev=False)
+    add_review_options(review)
     review.add_argument("--include-suppressed", action="store_true")
     review.add_argument("--fail-on-interrupt", action="store_true")
     return review
+
+
+def add_stats_parser(sub):
+    analyze = sub.add_parser("stats", help="measure attention noise and simulate policy impact",
+                             allow_abbrev=False)
+    analyze.epilog = "Both --now and --max-interrupts require --policy."
+    add_review_options(analyze)
+    analyze.add_argument("--since", metavar="ISO", help="inclusive lower bound on occurred_at")
+    analyze.add_argument("--until", metavar="ISO", help="inclusive upper bound on occurred_at")
+    analyze.add_argument("--tz", default="UTC", help="fixed offset for cadence (default: UTC)")
+    analyze.add_argument("--top", type=positive_integer, default=10, help="ranked rows per table (default: 10)")
+    return analyze
+
+
+def percentage(count, total):
+    return round(100 * count / total, 1) if total else 0.0
+
+
+def count_rows(counts, field):
+    return [{field: key, "count": count}
+            for key, count in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))]
+
+
+def policy_impact(args, policy, now, active, total):
+    routed = {"suppressed": []}
+    apply_policy(routed, active, policy, now, args.max_interrupts)
+    rules, mutes = Counter(), Counter()
+    for bucket in BUCKETS:
+        hits = mutes if bucket == "muted" else rules
+        hits.update(item["matched_rule"] for item in routed[bucket] if "matched_rule" in item)
+    interrupts = len(routed["interrupt"])
+    avoided = len(active) - interrupts
+    return dict(policy_name=routed["policy"], evaluated_at=routed["now"],
+                baseline_interrupts=len(active), policy_interrupts=interrupts,
+                interrupts_avoided=avoided, interrupt_reduction_pct=percentage(avoided, len(active)),
+                deferred=len(routed["defer"]), snoozed=len(routed["muted"]),
+                policy_suppressed=len(routed["suppressed"]), expired_mutes=len(routed["expired_mutes"]),
+                noise_reduction_pct=percentage(total - interrupts, total),
+                by_rule=count_rows(rules, "id"), by_mute=count_rows(mutes, "id"))
+
+
+def record_bucket(groups, field, key, interrupt):
+    if key not in groups:
+        groups[key] = {field: key, "total": 0, "interrupts": 0, "suppressed": 0}
+    row = groups[key]
+    row["total"] += 1
+    row["interrupts" if interrupt else "suppressed"] += 1
+    return row
+
+
+def collect_stats(args, policy, now, since, until):
+    offset = timedelta(minutes=zone_minutes(args.tz))
+    sources, tasks, owners, days, hours = {}, {}, {}, {}, {}
+    kinds, severities, gates, reasons = Counter(), Counter(), Counter(), Counter()
+    keys = set()
+    earliest = latest = None
+    unknown = filtered_unknown = 0
+
+    def include(event):
+        nonlocal filtered_unknown
+        stamp = utc_time(event["occurred_at"])
+        if stamp is None:
+            filtered_unknown += 1
+            return False
+        return (since is None or stamp >= since) and (until is None or stamp <= until)
+
+    def record(item, interrupt=False):
+        nonlocal earliest, latest, unknown
+        keys.add(item["dedupe_key"])
+        kinds[item["kind"]] += 1
+        severities[item["severity"]] += 1
+        action = interrupt and item["outcome"] == "ACTION_REQUIRED"
+        if action:
+            gates[item["gate_id"]] += 1
+        if not interrupt:
+            reasons[item["reason"]] += 1
+        source = record_bucket(sources, "source", item["source"], interrupt)
+        task = record_bucket(tasks, "task_ref", item["task_ref"], interrupt)
+        record_bucket(owners, "owner", item["owner"], interrupt)
+        source["action_required"] = source.get("action_required", 0) + action
+        source["risk_alert"] = source["interrupts"] - source["action_required"]
+        for row in (source, task):
+            row["duplicates"] = row.get("duplicates", 0) + (item["reason"] == "duplicate")
+
+        stamp = utc_time(item["occurred_at"])
+        if stamp is None:
+            unknown += 1
+            return
+        earliest = stamp if earliest is None else min(earliest, stamp)
+        latest = stamp if latest is None else max(latest, stamp)
+        try:
+            local = stamp + offset
+        except OverflowError:
+            unknown += 1
+            return
+        record_bucket(days, "date", local.date().isoformat(), interrupt)
+        record_bucket(hours, "hour", local.hour, interrupt)
+
+    # Suppression is final immediately. Only surviving revisions count as interrupts.
+    inputs = input_report()
+    active = read_triage_inputs(args.inputs, inputs, include=include if since or until else None,
+                                on_suppressed=record, line_limit=STATS_LINE_LIMIT)
+    for item in active.values():
+        record(item, interrupt=True)
+
+    for group in (sources, tasks):
+        for row in group.values():
+            row["noise_rate_pct"] = percentage(row["suppressed"], row["total"])
+    breakdowns = dict(
+        by_source=sorted(sources.values(), key=lambda r: (-r["suppressed"], -r["total"], r["source"])),
+        by_task=sorted(tasks.values(), key=lambda r: (-r["total"], -r["interrupts"], r["task_ref"])),
+        by_owner=sorted(owners.values(), key=lambda r: (-r["total"], -r["interrupts"], r["owner"])),
+        by_kind=count_rows(kinds, "kind"),
+        by_severity=[dict(severity=s, count=severities[s]) for s in reversed(SEVERITIES) if severities[s]],
+        by_gate=count_rows(gates, "gate_id"), suppression_reasons=count_rows(reasons, "reason"))
+    peak = max((row["interrupts"] for row in hours.values()), default=0)
+    cadence = dict(timezone=str(timezone(offset)).removeprefix("UTC") or "UTC",
+                   by_day=[days[d] for d in sorted(days)], by_hour=[hours[h] for h in sorted(hours)],
+                   peak_interrupt_hours=[h for h in sorted(hours) if peak and hours[h]["interrupts"] == peak],
+                   unknown_timestamp_events=unknown)
+    suppressed = sum(reasons.values())
+    total = len(active) + suppressed
+    actions = sum(gates.values())
+    baseline = dict(action_required=actions, risk_alert=len(active) - actions, interrupts=len(active),
+                    suppressed=suppressed, noise_reduction_pct=percentage(suppressed, total),
+                    interruption_rate_pct=percentage(len(active), total))
+    summary = dict(in_window_events=total, unique_keys=len(keys), duplicate_events=reasons["duplicate"],
+                   superseded_events=reasons["superseded"], baseline=baseline,
+                   window=dict(earliest_occurred_at=earliest and earliest.isoformat(),
+                               latest_occurred_at=latest and latest.isoformat(),
+                               unknown_timestamp_events=unknown + filtered_unknown))
+    pilot = dict(distinct_sources=dict(count=len(sources), target=2, met=len(sources) >= 2),
+                 meaningful_events=dict(count=len(active), target=5, met=len(active) >= 5),
+                 decision_events=dict(count=actions, note="Phone completion cannot be inferred from the event log."))
+    summary["window"].update(since=since and since.isoformat(), until=until and until.isoformat())
+    rows = [dict(input=row["input"], raw_events=row["raw_events"], valid_events=row["valid_events"],
+                 invalid_events=row["raw_events"] - row["valid_events"]) for row in inputs["by_input"]]
+    breakdowns["by_input"] = rows
+    summary["inputs"] = len(rows)
+    for field in ("raw_events", "valid_events", "invalid_events"):
+        summary[field] = sum(row[field] for row in rows)
+    summary["filtered_out_by_window"] = summary["valid_events"] - total
+    impact = policy_impact(args, policy, now, active, total) if args.policy else None
+    return dict(status=inputs["status"], summary=summary, breakdowns=breakdowns, cadence=cadence,
+                policy_impact=impact, pilot_readiness=pilot, invalid=inputs["invalid"], errors=inputs["errors"])
+
+
+def print_stats(report, markdown, top):
+    def heading(title):
+        print(("\n## " if markdown else "\n") + title)
+
+    def display(value):
+        if not isinstance(value, str):
+            return str(value)
+        value = single_line(value)
+        return value.translate(MARKDOWN_ESCAPES) if markdown else json.dumps(value, ensure_ascii=False)
+
+    def fields(row):
+        parts = []
+        for key, value in row.items():
+            if isinstance(value, (dict, list)) or value is None:
+                continue
+            rendered = f"{value:02}" if key == "hour" else display(value)
+            parts.append(f"{key}={rendered}" + ("%" if key.endswith("_pct") else ""))
+        return "  ".join(parts)
+
+    def table(name, rows, ranked=False):
+        shown = rows[:top] if ranked else rows
+        heading(f"{name} ({len(shown)}/{len(rows)})")
+        if markdown and shown:
+            columns = list(shown[0])
+            print()
+            print("| " + " | ".join(columns) + " |")
+            print("| " + " | ".join(["---"] * len(columns)) + " |")
+        for row in shown:
+            if markdown and "hour" in row:
+                row = dict(row, hour=f"{row['hour']:02}")
+            if markdown:
+                print("| " + " | ".join(display(row[key]) for key in columns) + " |")
+            else:
+                print("- " + fields(row))
+
+    print(("## " if markdown else "") + f"Attention stats ({report['status']})")
+    summary = report["summary"]
+    for keys in (("inputs", "raw_events", "valid_events", "invalid_events"),
+                 ("filtered_out_by_window", "in_window_events", "unique_keys", "duplicate_events", "superseded_events")):
+        print("- " + fields({key: summary[key] for key in keys}))
+    print("- Window  " + fields(summary["window"]))
+    heading("Baseline")
+    print("- " + fields(summary["baseline"]))
+    impact = report["policy_impact"]
+    if impact:
+        heading("Policy impact")
+        for keys in (("policy_name", "evaluated_at"),
+                     ("baseline_interrupts", "policy_interrupts", "interrupts_avoided", "interrupt_reduction_pct"),
+                     ("deferred", "snoozed", "policy_suppressed", "expired_mutes", "noise_reduction_pct")):
+            print("- " + fields({key: impact[key] for key in keys}))
+        for name in ("by_rule", "by_mute"):
+            table(name, impact[name], True)
+    heading("Pilot readiness")
+    for name, row in report["pilot_readiness"].items():
+        print(f"- {name}  " + fields(row))
+    for name, rows in report["breakdowns"].items():
+        table(name, rows, name in {"by_source", "by_task", "by_owner", "by_gate", "suppression_reasons"})
+    cadence = report["cadence"]
+    heading("Cadence")
+    peaks = ", ".join(f"{hour:02}" for hour in cadence["peak_interrupt_hours"])
+    print("- " + fields(cadence) + "  peak_interrupt_hours=" + (peaks or "none"))
+    for name in ("by_day", "by_hour"):
+        table(name, cadence[name])
+    issues = report["invalid"] + [issue for issue in report["errors"] if issue["errors"] == ["read"]]
+    if issues:
+        heading("Input errors")
+        for issue in issues:
+            print("- " + display(issue["input"]) + " " + format_result(issue))
+
+
+def stats(args, parser):
+    if len(set(args.format)) > 1:
+        parser.error("conflicting --format values")
+    validate_stdin(args, parser)
+    if args.policy is None and (args.max_interrupts is not None or args.now is not None):
+        parser.error("--max-interrupts and --now require --policy")
+    output, now = report_options(args, parser)
+    if not ZONE.fullmatch(args.tz):
+        parser.error("--tz requires UTC, Z or a valid fixed offset")
+    since = utc_time(args.since) if args.since is not None else None
+    until = utc_time(args.until) if args.until is not None else None
+    if args.since is not None and since is None:
+        parser.error("invalid --since timestamp")
+    if args.until is not None and until is None:
+        parser.error("invalid --until timestamp")
+    if since and until and since > until:
+        parser.error("--since must not be later than --until")
+    report = collect_stats(args, load_policy(args.policy, parser), now, since, until)
+    if output == "json":
+        print(json.dumps(report, ensure_ascii=True))
+    else:
+        print_stats(report, output == "markdown", args.top)
+    return int(report["status"] == "invalid")
 
 
 def fingerprint(value):
@@ -1064,7 +1355,7 @@ def adapt(args):
 
 class InboxParser(argparse.ArgumentParser):
     def error(self, message):
-        if sys.argv[1:2] in (["diff"], ["triage"]):
+        if sys.argv[1:2] in (["diff"], ["triage"], ["stats"]):
             self.exit(1, sys.argv[1] + ": " + single_line(message) + "\n")
         super().error(message)
 
@@ -1111,7 +1402,20 @@ def main():
         compare = add_diff_parser(sub)
         if sys.argv[1:2] != ["diff"]:
             review = add_triage_parser(sub)
-    args = parser.parse_args()
+            if sys.argv[1:2] != ["triage"]:
+                analyze = add_stats_parser(sub)
+    argv = sys.argv[1:]
+    if argv[:1] == ["stats"]:
+        # argparse otherwise treats a negative HH:MM offset as another option.
+        for index, arg in enumerate(argv):
+            if arg == "--":
+                break
+            if arg == "--tz" and index + 1 < len(argv) and ZONE.fullmatch(argv[index + 1]):
+                argv[index:index + 2] = ["--tz=" + argv[index + 1]]
+    args = parser.parse_args(argv)
+
+    if args.command == "stats":
+        return stats(args, analyze)
 
     if args.command == "triage":
         return triage(args, review)
