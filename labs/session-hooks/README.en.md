@@ -58,6 +58,33 @@ Run from `labs/session-hooks`. The inspector uses the hooks’ environment varia
 
 Missing or unreadable checklists give `UNKNOWN` open and coverage counts (`null` in JSON). `--strict` exits 2 for an unknown checklist or any finding, including duplicate, empty, truncated or overflowing items and invalid state. Otherwise it exits 0. Missing state directories and files older than seven days are informational. The inspector never creates or cleans up state.
 
+## Edit the checklist (Python 3.9+)
+
+Run [checklist.py](scripts/checklist.py) from `labs/session-hooks`. The items and date below are synthetic.
+
+```bash
+(
+demo="$(mktemp -d)" || exit 1
+export NEEDS_ME_PATH="$demo/needs-me.md"
+export NEEDS_ME_SOURCE_MARKERS='来源：|Source:'
+scripts/checklist.py add 'Synthetic A' --source demo                    # preview creation
+scripts/checklist.py add 'Synthetic A' --source demo --apply --create
+scripts/inspect_state.py --include-items                               # find fingerprints
+scripts/checklist.py dedupe --check --json
+scripts/checklist.py resolve b815 --note 'Synthetic OK' --apply
+scripts/checklist.py archive --date 2030-01-02 --format markdown       # preview both diffs
+scripts/checklist.py add --json -- '-Synthetic'                        # preview dash-leading text
+)
+```
+
+- Set `NEEDS_ME_PATH` or pass `--checklist PATH`. Preview is the default. `--check` exits 1 for pending changes and 0 for a clean result. Only `--apply` writes. Creating a checklist also requires `add --create` and an existing parent directory. Put common options before or after the command, and all options before `--`.
+- Choose `--format text|markdown|json` or `--json`. Diffs may contain private text. JSON usage errors return `{"ok": false, "error": "...", "exit_code": 2}` on stdout and exit 2. Edit errors exit 1. A closed output pipe preserves the operation’s exit status. Check the files before retrying.
+- The editor handles only unindented checklist lines outside backtick or tilde fences and HTML comments. The hook and inspector can still list examples inside these blocks. `dedupe` keeps the first open line per fingerprint. Both cleanup commands refuse to remove a parent with indented children or continuation text, even after blank lines. Existing line endings are retained.
+- `add` skips open duplicates. As in the inspector, the fingerprint is the first 16 hex digits of SHA-256 over the full line after removing the source suffix and trailing whitespace. Internal spaces matter. Choose Chinese attribution with `--source-marker '来源：'`. If overlapping `--source-markers` change the fingerprint, reorder the markers. Use a UTF-8 locale or `PYTHONUTF8=1`. Text and markers reject line breaks, controls and Unicode format characters.
+- `resolve` checks all matches for each unique 4–16 digit hex prefix. Options can go between prefixes. Missing or ambiguous matches cancel the batch. With a synthetic date, `--date 2030-01-02` appends ` [resolved 2030-01-02]`, adding `--note OK` gives ` [resolved 2030-01-02: OK]`, and a note alone gives ` (resolved: OK)`. `--now` takes Unix seconds in UTC.
+- `add` and `resolve` enforce the hook’s 256 KiB limit. `dedupe` and `archive` accept up to 4 MiB and warn if the result still exceeds 256 KiB. `archive` moves completed items under a UTC date to the sibling `<stem>.archive<suffix>` (e.g. `needs-me.archive.md`) or `--archive PATH`. With no completed items it skips reading archive contents. Existing archive input is capped at 32 MiB. Previews above 256 KiB show only the append for that file.
+- `--apply` locks sibling `.lock` files and rejects multiple hard links. It backs up the existing checklist to `.bak.<UTC timestamp>` unless given `--no-backup`. Each atomic replacement preserves ordinary permission bits only. The editor syncs file contents and requests directory sync after each replacement, archive first. Unsupported directory sync limits crash durability, including for backup names. After interruption, check both files for duplicates before retrying.
+
 ## Install
 
 ```bash
@@ -184,11 +211,11 @@ Not a task system, a reminder service or an archiving tool. Each hook does one t
 
 - Claude Code (a version with `UserPromptSubmit` / `Stop` / `SessionStart` hooks), macOS or Linux.
 - Python 3, standard library only — nothing to `pip install`.
-- No network, no login, no API keys. It reads your checklist file and writes per-session counters under `~/.local/state/claude-session-hooks/`, cleaned up after 7 idle days.
+- No network, no login, no API keys. The hooks read your checklist file and write per-session counters under `~/.local/state/claude-session-hooks/`, cleaned up after 7 idle days.
 
 ## Verified
 
-`python3 tests/run.py` feeds synthetic events with a throwaway HOME; all 79 cases pass (`SESSION_HOOKS_TESTS_OK 79`). The author runs all three hooks daily. This shows the hook behaviour is repeatable, not that your Claude Code version sends the same event fields.
+`python3 tests/run.py` feeds synthetic events with a throwaway HOME; all 104 cases pass (`SESSION_HOOKS_TESTS_OK 104`). The author runs all three hooks daily. This shows the hook behaviour is repeatable, not that your Claude Code version sends the same event fields.
 
 ## Roadmap
 

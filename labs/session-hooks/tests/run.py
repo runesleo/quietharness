@@ -1536,6 +1536,497 @@ def configure_concurrent_apply():
     expect(len(list(home.glob("settings.json.bak.*"))) == 3, path)
 
 
+# ---------- checklist (all content and dates below are synthetic) ----------
+
+CHECKLIST = LAB / "scripts/checklist.py"
+
+
+def checklist_cli(path, *args, code=0, env=None, fmt="json"):
+    command = [sys.executable, CHECKLIST, *map(str, args)]
+    if fmt:
+        index = command.index("--") if "--" in command else len(command)
+        command[index:index] = ["--format", fmt]
+    proc = subprocess.run(command, cwd=LAB, capture_output=True, text=True, timeout=10,
+                          env={"HOME": str(path.parent), "NEEDS_ME_PATH": str(path),
+                               "PYTHONUTF8": "1", **(env or {})})
+    expect(proc.returncode == code and "Traceback" not in proc.stderr, (args, proc.stderr, proc.stdout[:500]))
+    options = command[:command.index("--")] if "--" in command else command
+    json_mode = ("--json" in options or "--format=json" in options or
+                 any(pair == ("--format", "json") for pair in zip(options, options[1:])))
+    if code == 2:
+        if json_mode:
+            data = json.loads(proc.stdout)
+            expect(not proc.stderr and data["ok"] is False and data["error"] and data["exit_code"] == 2, proc)
+            return data
+        expect("usage:" in proc.stderr and not proc.stdout, proc)
+        return
+    expect(not proc.stderr, proc.stderr)
+    if not json_mode:
+        return proc.stdout
+    data = json.loads(proc.stdout)
+    expect(data["schema_version"] == 1 and data["checklist"] == str(path), data)
+    expect(data["mode"] in ("apply", "check", "dry-run") and isinstance(data["changed"], bool), data)
+    expect(isinstance(data["diff"], str) and type(data["items_affected"]) is int, data)
+    expect(data["ok"] == (code == 0 or ("--check" in args and data["changed"])), data)
+    return data
+
+
+@case
+def checklist_create_and_formats():
+    home = Path(TMP).resolve() / "checklist-create"
+    home.mkdir()
+    path = home / "needs-me.md"
+    args = ("add", "Synthetic  A", "--source", "sample")
+    preview = checklist_cli(path, "--json", *args, fmt=None)
+    expect(preview["command"] == "add" and preview["created"] and not preview["applied"], preview)
+    expect("--- /dev/null" in preview["diff"] and "+- [ ] Synthetic  A Source: sample" in preview["diff"], preview)
+    checklist_cli(path, *args, "--check", code=1)
+    for fmt in ("text", "markdown"):
+        output = checklist_cli(path, *args, "--create", fmt=fmt)
+        expect("@@" in output and ("\x60\x60\x60diff" in output) == (fmt == "markdown"), output)
+    expect(not list(home.iterdir()), home)
+    expect("--create" in checklist_cli(path, *args, "--apply", code=1)["error"], path)
+    expect(not path.exists(), path)
+    data = checklist_cli(path, "--apply", *args, "--create", "--checklist", path,
+                         env={"NEEDS_ME_PATH": ""})
+    expect(data["backup"] is None and data["applied"] and path.stat().st_mode & 0o777 == 0o600, data)
+    expect(path.read_bytes() == b"- [ ] Synthetic  A Source: sample\n", path)
+    for mode in ("--apply", "--check"):
+        data = checklist_cli(path, "add", "Synthetic  A", "--source-marker", "来源：", "--source", "B", mode)
+        expect(data["status"] == "duplicate" and not data["changed"] and not data["backup"], data)
+    expect(not list(home.glob("*.bak.*")), home)
+
+
+@case
+def checklist_fingerprints_and_resolve():
+    home = Path(TMP).resolve() / "checklist-parity"
+    home.mkdir()
+    path = home / "list"
+    raw = b"\xef\xbb\xbf# Synthetic\r\n- [ ] A  B   Origin: old\r\n- [ ] A B\r\n"
+    path.write_bytes(raw)
+    env = needs_env(path, "checklist-parity/seen")
+    env["NEEDS_ME_SOURCE_MARKERS"] = " Origin:||经由 "
+    duplicate = checklist_cli(path, "add", "A  B", "--source", "new", env=env)
+    expect(duplicate["status"] == "duplicate", duplicate)
+    added = checklist_cli(path, "add", "合成", "--source", "new", "--source-marker", "经由",
+                          "--apply", "--no-backup", env=env)
+    expect(path.read_bytes() == raw + "- [ ] 合成 经由 new\r\n".encode() and added["backup"] is None, added)
+    before = path.read_bytes() + b"- [ ] A  B Origin: other"
+    path.write_bytes(before)
+    ids = [item["fingerprint"] for item in inspected(home, env=env)["checklist"]["items"]]
+    context = ctx_of(run("needs_me_surface.py", {"hook_event_name": "SessionStart"}, env))
+    expect(len(ids) == 3 and all(f"[{fp}]" in context for fp in ids), context)
+    expect((ids[0], ids[2]) == (duplicate["fingerprint"], added["fingerprint"]), ids)
+    args = ("resolve", ids[0][:8].upper(), ids[2], ids[0], "--note", "OK", "--now", "0",
+            "--source-markers", "Origin:|经由")
+    preview = checklist_cli(path, *args)
+    expect(preview["matched_lines"] == [2, 4, 5] and preview["items_affected"] == 3, preview)
+    checklist_cli(path, *args, "--check", code=1)
+    expect(before == path.read_bytes(), path)
+    done = checklist_cli(path, *args, "--apply")
+    expect(Path(done["backup"]).read_bytes() == before and done["diff"] == preview["diff"], done)
+    expected = ("\ufeff# Synthetic\r\n- [x] A  B   Origin: old [resolved 1970-01-01: OK]\r\n- [ ] A B\r\n"
+                "- [x] 合成 经由 new [resolved 1970-01-01: OK]\r\n- [x] A  B Origin: other [resolved 1970-01-01: OK]")
+    expect(path.read_bytes() == expected.encode(), path.read_bytes())
+    expect(inspected(home, env=env)["checklist"]["open_count"] == 1, path)
+
+
+@case
+def checklist_prefix_errors_and_indentation():
+    import hashlib
+
+    home = Path(TMP).resolve() / "checklist-prefix"
+    home.mkdir()
+    path = home / "list"
+    prefixes = {}
+    for i in range(10000):
+        line = f"- [ ] Synthetic {i}"
+        fp = hashlib.sha256(line.encode()).hexdigest()[:16]
+        if fp[:4] in prefixes:
+            first, other = prefixes[fp[:4]]
+            break
+        prefixes[fp[:4]] = (line, fp)
+    nested = "  - [ ] Synthetic nested"
+    nested_id = hashlib.sha256(nested.encode()).hexdigest()[:16]
+    raw = f"{first}\n{line}\n{nested}\r\n".encode()
+    path.write_bytes(raw)
+    for bad in ("abc", "xyz1", "0" * 17, "0" * 16, fp[:4]):
+        error = checklist_cli(path, "resolve", other, bad, "--apply", code=1)["error"]
+        if bad == fp[:4]:
+            expect("ambiguous" in error and fp in error and other in error, error)
+        expect(path.read_bytes() == raw and not list(home.glob("*.bak.*")), path)
+    checklist_cli(path, "resolve", nested_id, "--apply", code=1)
+    expect(path.read_bytes() == raw, path)
+
+
+@case
+def checklist_dedupe_and_archive():
+    home = Path(TMP).resolve() / "checklist-move"
+    home.mkdir()
+    path = home / "list.md"
+    target = home / "list.archive.md"
+    keep = b"\xef\xbb\xbf# Synthetic\r\n\r\n<!-- sample -->\n- [ ] A Source: one\r\n  - [ ] A\r\n- [ ]\r\n"
+    done = b"- [X] B\r\n- [x] A"
+    raw = keep + b"- [ ] A Source: two\r\n- [ ] A\n" + done
+    path.write_bytes(raw)
+    for command in ("dedupe", "archive"):
+        checklist_cli(path, command)
+        checklist_cli(path, command, "--check", code=1)
+        expect(list(home.iterdir()) == [path] and path.read_bytes() == raw, path)
+    data = checklist_cli(path, "dedupe", "--apply")
+    removed = data["removed"]
+    expect([(r["line"], r["text"]) for r in removed] == [(7, "A Source: two"), (8, "A")], data)
+    expect(removed[0]["fingerprint"] == removed[1]["fingerprint"] and path.read_bytes() == keep + done, data)
+    checklist_cli(path, "dedupe", "--check")
+    data = checklist_cli(path, "archive", "--date", "2030-01-02", "--apply")
+    expect(data["items_affected"] == 2 and Path(data["backup"]).read_bytes() == keep + done, data)
+    expect(data["archive"] == str(target) and path.read_bytes() == keep, data)
+    expect(target.read_bytes() == b"## Archived 2030-01-02\r\n\r\n" + done + b"\r\n", target.read_bytes())
+    checklist_cli(path, "archive", "--check")
+    path.write_bytes(keep + done)
+    custom = home / "other.md"
+    custom.write_bytes(b"\xef\xbb\xbf# Synthetic")
+    checklist_cli(path, "archive", "--archive", custom, "--apply", "--no-backup", "--now", "0")
+    expect(custom.read_bytes() == b"\xef\xbb\xbf# Synthetic\n\n## Archived 1970-01-01\n\n- [X] B\n- [x] A\n", custom)
+    expect(len(list(home.glob("*.bak.*"))) == 2, home)
+
+
+@case
+def checklist_invalid_inputs():
+    home = Path(TMP).resolve() / "checklist-invalid"
+    home.mkdir()
+    path = home / "list"
+    raw = b"- [ ] Synthetic\n"
+    path.write_bytes(raw)
+    fp = checklist_cli(path, "add", "Synthetic")["fingerprint"]
+    for args in (("add", " "), ("add", "a\rb"), ("add", "a\n- [ ] extra"), ("add", "a\x1bb"),
+                 ("add", "a", "--source", "a\u2028b"), ("add", "a", "--source", "x", "--source-marker", "bad"),
+                 ("resolve", fp, "--note", "a\nb"), ("archive", "--date", "2030-02-30"), ("archive", "--now", "nan")):
+        checklist_cli(path, *args, "--apply", code=1)
+        expect(path.read_bytes() == raw, args)
+    for args in (("--apply", "dedupe", "--check"), ("dedupe", "--json"), ("add", "x", "--no-backup")):
+        checklist_cli(path, *args, fmt="text", code=2)
+    checklist_cli(path, "dedupe", env={"NEEDS_ME_PATH": ""}, code=2)
+    many = raw * 2000
+    path.write_bytes(many)
+    data = checklist_cli(path, "resolve", fp, "--note", "合成" * 100, "--apply", code=1)
+    expect("262144" in data["error"] and path.read_bytes() == many, data)
+    for raw in (b"\xff", b"x" * 262145, b"x" * 262140):
+        path.write_bytes(raw)
+        checklist_cli(path, "add", "合成", "--apply", code=1)
+        expect(path.read_bytes() == raw, path)
+
+
+@case
+def checklist_links_and_special_files():
+    home = Path(TMP).resolve() / "checklist-links"
+    home.mkdir()
+    path = home / "list"
+    raw = b"- [x] Synthetic\n"
+    path.write_bytes(raw)
+    link = home / "link"
+    link.symlink_to(path)
+    alias = home / "alias"
+    os.link(path, alias)
+    pipe = home / "pipe"
+    os.mkfifo(pipe)
+    for target in (path, alias, link, pipe):
+        checklist_cli(path, "archive", "--archive", target, "--apply", code=1)
+    for target in (link, pipe):
+        checklist_cli(target, "add", "A", "--apply", code=1)
+    other = home / "other"
+    other.write_bytes(raw)
+    (home / "other.lock").symlink_to(home / "missing")
+    checklist_cli(other, "add", "A", "--apply", code=1)
+    expect(other.read_bytes() == raw, other)
+    expect(path.read_bytes() == raw and not (home / "missing").exists(), home)
+
+
+@case
+def checklist_backup_link_and_replace_failure():
+    home = Path(TMP).resolve() / "checklist-failure"
+    home.mkdir()
+    path = home / "list"
+    path.write_bytes(b"- [x] Synthetic\n")
+    with patch.object(sys, "path", [str(LAB / "scripts"), *sys.path]):
+        module = runpy.run_path(str(CHECKLIST))
+    with patch.object(sys, "argv", ["checklist.py", "archive", "--apply", "--checklist", str(path)]):
+        args = module["arguments"]()
+    backup = home / "list.bak.synthetic"
+    backup.symlink_to(path)
+    execute = module["execute"]
+    try:
+        module["single_line"]("A\0B", "text")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("NUL accepted")
+    with patch.dict(execute.__globals__, datetime=Mock()) as namespace:
+        namespace["datetime"].now.return_value.strftime.return_value = ".bak.synthetic"
+        try:
+            execute(args, {})
+        except ValueError as exc:
+            expect("symlink" in str(exc), exc)
+        else:
+            raise AssertionError("backup symlink accepted")
+    args.no_backup = True
+    with patch.object(os, "replace", side_effect=OSError("synthetic failure")):
+        try:
+            execute(args, {})
+        except OSError as exc:
+            expect(str(exc) == "synthetic failure", exc)
+        else:
+            raise AssertionError("expected failed archive write")
+    expect(not (home / "list.archive").exists() and not list(home.glob(".checklist-*")), home)
+    expect(backup.is_symlink() and path.read_bytes() == b"- [x] Synthetic\n", home)
+
+
+@case
+def checklist_concurrent_add():
+    home = Path(TMP).resolve() / "checklist-concurrent"
+    home.mkdir()
+    path = home / "list"
+    path.write_bytes(b"")
+    processes = [subprocess.Popen([sys.executable, CHECKLIST, "add", f"Synthetic {i}", "--apply", "--json"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  env={"HOME": str(home), "NEEDS_ME_PATH": str(path)})
+                 for i in (0, 1, 2, 0, 1, 2)]
+    for proc in processes:
+        out, err = proc.communicate(timeout=10)
+        expect(proc.returncode == 0 and json.loads(out)["ok"] and not err, (out, err))
+    expect(sorted(path.read_text().splitlines()) == [f"- [ ] Synthetic {i}" for i in range(3)], path)
+    expect(len(list(home.glob("*.bak.*"))) == 3, path)
+
+
+@case
+def checklist_markdown_context():
+    path = Path(TMP).resolve() / "context.md"
+    sample = "- [ ] Synthetic\n- [ ] Synthetic\n- [x] Synthetic example\n"
+    hidden = ("```inline```\n ````md\n```\n" + sample + "````\n~~~\n<!--\n" + sample +
+              "~~~~\nintro <!-- a --> <!--\n~~~\n" + sample + "-->\n")
+    path.write_text(hidden)
+    fp = checklist_cli(path, "add", "Synthetic")["fingerprint"]
+    checklist_cli(path, "resolve", fp, "--apply", code=1)
+    for cmd in ("dedupe", "archive"):
+        expect(not checklist_cli(path, cmd, "--apply")["changed"], cmd)
+    path.write_text(hidden + sample)
+    for cmd in (("dedupe",), ("resolve", fp), ("archive",)):
+        checklist_cli(path, *cmd, "--apply")
+        expect(path.read_text().startswith(hidden), cmd)
+    expect(path.read_text() == hidden, path)
+    for opening in ("~~~", "<!--"):
+        path.write_text(opening + "\n" + sample)
+        checklist_cli(path, "add", "Synthetic", "--apply", code=1)
+
+
+@case
+def checklist_parent_guard():
+    path = Path(TMP).resolve() / "parent.md"
+    for cmd, parent in (("dedupe", "- [ ] Synthetic"), ("archive", "- [X] Synthetic")):
+        for child in ("  - [ ] Synthetic child", "\n\tSynthetic continuation"):
+            raw = f"- [ ] Synthetic\n{parent}\n{child}\n"
+            path.write_text(raw)
+            error = checklist_cli(path, cmd, "--apply", code=1)["error"]
+            expect("line 2" in error and "indented" in error and path.read_text() == raw, error)
+    expect(not path.with_suffix(".archive.md").exists(), path)
+
+
+@case
+def checklist_usage_and_locale():
+    path = Path(TMP).resolve() / "usage.md"
+    for args in (("--json", "archive", "--now", "bogus"), ("add", "-x", "--json"),
+                 ("--format=json", "--apply", "dedupe", "--check"), ("--format", "json", "unknown"),
+                 ("resolve", "abcd", "--bad", "ffff", "--json"), ("--json",)):
+        checklist_cli(path, *args, fmt=None, code=2)
+    expect("+- [ ] -x" in checklist_cli(path, "add", "--", "-x")["diff"], path)
+    checklist_cli(path, "add", "--bad", "--", "--json", fmt=None, code=2)
+    error = checklist_cli(path, "add", "合成", code=2,
+                          env={"LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"})["error"]
+    expect("PYTHONUTF8=1" in error, error)
+    for args in (("--now", "inf"), ("--now", "-1"), ("--date", "２０３０-01-02"), ("--date", "2030-13-01")):
+        path.write_bytes(b"")
+        checklist_cli(path, "archive", *args, code=1)
+
+
+@case
+def checklist_output_delivery():
+    path = Path(TMP).resolve() / "delivery.md"
+    path.write_bytes(b"#" * 100000)
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    with os.fdopen(write_fd, "wb") as broken:
+        proc = subprocess.run([sys.executable, CHECKLIST, "add", "Synthetic", "--checklist", path,
+                               "--apply", "--json"], stdout=broken, stderr=subprocess.PIPE, timeout=10)
+    expect(proc.returncode == 0 and not proc.stderr and path.read_bytes().endswith(b"- [ ] Synthetic\n"), proc)
+    with patch.object(sys, "path", [str(LAB / "scripts"), *sys.path]):
+        main_fn = runpy.run_path(str(CHECKLIST))["main"]
+    import errno
+    import io
+
+    full = Mock(closed=False)
+    full.buffer.write.side_effect = OSError(errno.ENOSPC, "synthetic full disk")
+    full.fileno.side_effect = OSError()
+    stderr = io.StringIO()
+    argv = ["checklist.py", "--checklist", str(path), "dedupe"]
+    with patch.multiple(sys, argv=argv, stdout=full, stderr=stderr):
+        expect(main_fn() == 1 and "output delivery failed" in stderr.getvalue(), stderr.getvalue())
+    with open(path) as closed:
+        pass
+    for stream in (None, closed):
+        for args, code in ((["dedupe"], 0), (["resolve", "0000"], 1)):
+            argv = ["checklist.py", "--checklist", str(path), *args]
+            with patch.multiple(sys, argv=argv, stdout=stream, stderr=stream):
+                expect(main_fn() == code, argv)
+
+
+@case
+def checklist_recovery_and_archive_limits():
+    path = Path(TMP).resolve() / "recovery.md"
+    target = path.with_suffix(".archive.md")
+    path.write_bytes(b"- [ ] Synthetic\n")
+    target.write_bytes(b"\xff")
+    checklist_cli(path, "archive", "--apply")
+    checklist_cli(path, "archive", "--archive", path, code=1)
+    expect(target.read_bytes() == b"\xff", target)
+    item = b"- [ ] Synthetic " + b"A" * 140000 + b"\n"
+    path.write_bytes(item * 2)
+    checklist_cli(path, "dedupe", "--apply")
+    expect(path.read_bytes() == item, path)
+    path.write_bytes(item * 2 + b"- [x] Synthetic\n")
+    history = b"#" * 300000
+    target.write_bytes(history)
+    data = checklist_cli(path, "archive", "--apply")
+    expect("262144" in data["warning"] and "####" not in data["diff"], data["warning"])
+    expect(path.read_bytes() == item * 2 and target.read_bytes().startswith(history + b"\n"), target)
+    with target.open("wb") as stream:
+        stream.truncate(32 * 1024 * 1024 + 1)
+    checklist_cli(path, "archive", "--apply")
+    path.write_bytes(b"- [x] Synthetic")
+    expect("33554432" in checklist_cli(path, "archive", code=1)["error"], target)
+    with path.open("wb") as stream:
+        stream.truncate(4 * 1024 * 1024 + 1)
+    for cmd in ("archive", "dedupe"):
+        expect("4194304" in checklist_cli(path, cmd, code=1)["error"], path)
+
+
+@case
+def checklist_markers_and_endings():
+    path = Path(TMP).resolve() / "endings.md"
+    args = ("add", "Synthetic", "--source", "demo")
+    error = checklist_cli(path, *args, "--source-markers", "our|Source:", code=1)["error"]
+    expect("fingerprint" in error, error)
+    fp = checklist_cli(path, *args, env={"NEEDS_ME_SOURCE_MARKERS": ""})["fingerprint"]
+    for marker in ("A\u2028|Source:", "Source:\r", "\x1b", "A\x85"):
+        checklist_cli(path, *args, "--source-markers", marker, code=2)
+    for ending in ("\r", "\u2028", "\u2029", "\x85", "\x1c"):
+        path.write_bytes(b"\xef\xbb\xbf")
+        checklist_cli(path, *args, "--apply")
+        raw = path.read_bytes()[:-1] + ending.encode()
+        path.write_bytes(raw)
+        data = checklist_cli(path, "resolve", fp, "--note", "OK", "--apply")
+        expect("No newline" not in data["diff"] and " (resolved: OK)" in data["diff"], data)
+        checklist_cli(path, "add", "Synthetic next", "--apply")
+        expect(path.read_bytes().endswith((ending + "- [ ] Synthetic next" + ending).encode()), path)
+
+
+@case
+def checklist_dates_and_intermixed_flags():
+    path = Path(TMP).resolve() / "dates.md"
+    path.write_bytes(b"- [ ] Synthetic A\n- [ ] Synthetic B\n")
+    a, b = [checklist_cli(path, "add", "Synthetic " + name)["fingerprint"] for name in "AB"]
+    for opt, value, stamp in (("--date", "2030-01-02", "2030-01-02"), ("--now", "0", "1970-01-01")):
+        data = checklist_cli(path, "resolve", a[:6], "--json", b, opt, value, fmt=None)
+        expect(data["diff"].count(f" [resolved {stamp}]") == 2, data)
+    checklist_cli(path, "--json", "resolve", a, "--date", "2030-01-02", b, "--note", "OK", "--apply", fmt=None)
+    expect(path.read_text().count(" [resolved 2030-01-02: OK]") == 2, path)
+    checklist_cli(path, "resolve", a, code=1)
+
+
+@case
+def checklist_hardlinks_and_modes():
+    path = Path(TMP).resolve() / "links.md"
+    target = path.with_suffix(".archive.md")
+    path.write_bytes(b"- [x] Synthetic\n")
+    target.write_bytes(b"# Synthetic\n")
+    path.chmod(0o640)
+    target.chmod(0o604)
+    alias = path.with_suffix(".alias")
+    for doc in (path, target):
+        os.link(doc, alias)
+        checklist_cli(path, "archive")
+        expect("hard link" in checklist_cli(path, "archive", "--apply", code=1)["error"], doc)
+        expect(doc.samefile(alias), alias)
+        alias.unlink()
+    checklist_cli(path, "archive", "--apply")
+    expect(path.stat().st_mode & 0o777 == 0o640 and target.stat().st_mode & 0o777 == 0o604, path)
+
+
+@case
+def checklist_publication_order():
+    import errno
+    import io
+    import stat
+
+    path = Path(TMP).resolve() / "order.md"
+    target = path.with_suffix(".archive.md")
+    with patch.object(sys, "path", [str(LAB / "scripts"), *sys.path]):
+        main_fn = runpy.run_path(str(CHECKLIST))["main"]
+    replace = os.replace
+    sync = os.fsync
+
+    def publish(src, dst, **kwargs):
+        events.append(dst)
+        if fail_second and dst == path.name:
+            raise OSError("synthetic second replacement failure")
+        replace(src, dst, **kwargs)
+
+    def flush(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            events.append("sync")
+            if sync_error:
+                raise OSError(sync_error, "synthetic sync error")
+        else:
+            sync(fd)
+
+    argv = ["checklist.py", "archive", "--checklist", str(path), "--apply", "--json"]
+    for fail_second, sync_error in ((True, None), (False, errno.EINVAL), (False, errno.EBADF), (False, errno.EIO)):
+        events = []
+        path.write_bytes(b"- [x] Synthetic\n")
+        output = io.StringIO()
+        with patch.multiple(sys, argv=argv, stdout=output), patch.multiple(os, replace=publish, fsync=flush):
+            code = main_fn()
+        data = json.loads(output.getvalue())
+        expect(data["archive_written"] and b"Synthetic" in target.read_bytes(), data)
+        expected = [target.name, "sync"]
+        if sync_error != errno.EIO:
+            expected.append(path.name)
+            if not fail_second:
+                expected.append("sync")
+        expect(events == expected, events)
+        if fail_second or sync_error == errno.EIO:
+            expect(code == 1 and not data["applied"] and "duplicates" in data["error"] and path.read_bytes(), data)
+        else:
+            expect(code == 0 and data["applied"] and not path.read_bytes(), data)
+
+
+@case
+def checklist_shared_archive():
+    home = Path(TMP).resolve() / "shared"
+    home.mkdir()
+    archive = home / "archive.md"
+    processes = []
+    for i in range(3):
+        path = home / str(i)
+        path.write_text(f"- [x] Synthetic {i}\n")
+        processes.append(subprocess.Popen([sys.executable, CHECKLIST, "archive", "--archive", archive,
+                                           "--checklist", path, "--apply", "--json"],
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+    for proc in processes:
+        out, err = proc.communicate(timeout=10)
+        expect(proc.returncode == 0 and json.loads(out)["applied"] and not err, (out, err))
+    expect(all(archive.read_text().count(f"Synthetic {i}") == 1 for i in range(3)), archive)
+
+
 def main():
     global TMP
     with tempfile.TemporaryDirectory() as tmp:

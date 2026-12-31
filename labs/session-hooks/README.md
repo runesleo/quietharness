@@ -59,6 +59,33 @@ scripts/inspect_state.py --checklist examples/needs-me.example.md --json --stric
 
 清单缺失或无法读取时，未完成数和覆盖数显示为 `UNKNOWN`（JSON 为 `null`）。`--strict` 遇到未知清单或发现异常（如重复、空白、截断、超出首批上限或状态损坏）返回 2，否则返回 0。缺少状态目录或状态超过 7 天仅作提示，脚本不会创建或清理状态。
 
+## 编辑清单（Python 3.9+）
+
+在 `labs/session-hooks` 下运行 [checklist.py](scripts/checklist.py)。以下条目和日期均为合成示例。
+
+```bash
+(
+demo="$(mktemp -d)" || exit 1
+export NEEDS_ME_PATH="$demo/needs-me.md"
+export NEEDS_ME_SOURCE_MARKERS='来源：|Source:'
+scripts/checklist.py add 'Synthetic A' --source demo                    # 预览新文件
+scripts/checklist.py add 'Synthetic A' --source demo --apply --create
+scripts/inspect_state.py --include-items                               # 查看指纹
+scripts/checklist.py dedupe --check --json
+scripts/checklist.py resolve b815 --note 'Synthetic OK' --apply
+scripts/checklist.py archive --date 2030-01-02 --format markdown       # 预览两个文件的差异
+scripts/checklist.py add --json -- '-Synthetic'                        # 预览以短横线开头的正文
+)
+```
+
+- 用环境变量 `NEEDS_ME_PATH` 或 `--checklist PATH` 指定清单。默认只预览，`--check` 有变化返回 1，无变化返回 0。仅 `--apply` 写入，首次创建还需 `add --create` 和已有父目录。通用选项可放在子命令前后，所有选项都要放在 `--` 之前。
+- 输出可选 `--format text|markdown|json` 或 `--json`，差异可能包含私人正文。JSON 模式下参数用法错误会向标准输出写入 `{"ok": false, "error": "...", "exit_code": 2}` 并返回 2。编辑错误返回 1。输出管道关闭时保留操作的退出码，重试前请先检查文件。
+- 编辑器只处理没有缩进的顶层清单项，跳过反引号或波浪号围栏内的代码及 HTML 注释。钩子和检查器仍可能列出其中的示例。`dedupe` 保留每个指纹的第一条未完成项。两种清理命令都会拒绝删除带缩进子项或续行的父项，即使中间隔有空行。保留原有行尾。
+- `add` 跳过指纹相同的未完成项。指纹沿用检查器规则，取整行去掉来源后缀和尾部空白后的 SHA-256 前 16 位十六进制字符，保留内部空格。可用 `--source-marker '来源：'` 选择中文。若 `--source-markers` 中的标记重叠导致添加来源后指纹改变，请调整标记顺序。请使用 UTF-8 区域设置或 `PYTHONUTF8=1`。正文与标记均禁止换行符、控制字符和 Unicode 格式字符。
+- `resolve` 接受一个或多个能唯一确定指纹的 4–16 位十六进制前缀，勾选所有匹配行。前缀之间可穿插选项。找不到或有歧义时整批取消。以合成日期为例，`--date 2030-01-02` 追加 ` [resolved 2030-01-02]`，同时指定 `--note OK` 则追加 ` [resolved 2030-01-02: OK]`，仅指定备注则追加 ` (resolved: OK)`。`--now` 接受 Unix 秒数，按 UTC 取日期。
+- `add` 和 `resolve` 遵守钩子的 256 KiB 上限。`dedupe` 和 `archive` 可清理最大 4 MiB 的清单，清理后仍超过 256 KiB 会给出警告。`archive` 按 UTC 日期将已完成项移到同目录的 `<stem>.archive<suffix>`（如 `needs-me.archive.md`），可用 `--archive PATH` 指定。没有已完成项时不读取归档内容。已有归档最多读取 32 MiB，超过 256 KiB 时归档差异只展示追加部分。
+- `--apply` 用同目录的 `.lock` 文件加锁，拒绝有多个硬链接的文件。修改前备份已有清单到 `.bak.<UTC时间>`，可用 `--no-backup` 跳过。每个文件单独原子替换，只保留普通权限位。编辑器同步文件内容，先替换归档再替换清单，每次替换后请求同步父目录。若文件系统不支持目录同步，崩溃后可能丢失目录项，包括备份文件名。若中途停止，重试前请检查两边是否已有相同条目。
+
 ## 安装
 
 ```bash
@@ -185,11 +212,11 @@ scripts/configure.py --remove --remove-env --apply
 
 - Claude Code（支持 `UserPromptSubmit` / `Stop` / `SessionStart` 钩子的版本），macOS 或 Linux。
 - Python 3，只用标准库，不用 `pip install`。
-- 不联网、不登录、不需要任何 API key。只读你的清单文件，只在 `~/.local/state/claude-session-hooks/` 写每个会话的计数，7 天不动自动清掉。
+- 不联网、不登录、不需要任何 API key。三个钩子只读你的清单文件，只在 `~/.local/state/claude-session-hooks/` 写每个会话的计数，7 天不动自动清掉。
 
 ## 已验证
 
-`python3 tests/run.py` 用临时 HOME 喂合成事件，79 个用例全部通过（`SESSION_HOOKS_TESTS_OK 79`）。三个钩子作者每天在用；这证明的是钩子行为可重复，不代表在你的 Claude Code 版本上一定拿得到同样的事件字段。
+`python3 tests/run.py` 用临时 HOME 喂合成事件，104 个用例全部通过（`SESSION_HOOKS_TESTS_OK 104`）。三个钩子作者每天在用；这证明的是钩子行为可重复，不代表在你的 Claude Code 版本上一定拿得到同样的事件字段。
 
 ## 接下来
 
