@@ -79,6 +79,27 @@ python3 scripts/dossier.py --root demo-archive --session demo-a --session cursor
 - 默认再次检查标题、会话 ID、工作目录和正文中的常见凭证，包括网址中的登录信息和敏感参数。摘要按类别统计本次替换，重叠的区域只计一次，已有脱敏标记不重复计数。缺少结束标记的私钥只遮盖起始标记和后续疑似密钥内容。`--mask-pii` 额外匹配邮箱和疑似电话号码，保留 ISO 日期和时间戳。**脱敏只能尽力匹配，无法保证清除所有隐私。** 分享前请人工核对全文，尤其是人名、路径和非标准凭证。
 - **`--no-redact` 会关闭本次凭证脱敏和个人信息遮盖**，标准错误和档案中都会给出警告。原归档里已经替换的值无法恢复。
 
+## 归档统计（stats）
+
+在 `labs/chat-export` 下运行 `scripts/stats.py`（Python 3.9+，仅标准库），查看会话总量、来源分布、时间趋势和消息最多的会话。只读已导出的 Markdown，不输出消息正文，不建索引、不改水位。以下路径和日期均为合成示例。
+
+```bash
+python3 scripts/stats.py
+python3 scripts/stats.py demo-archive extra.md --source cursor --since 2030-01-01 --until 2030-01-31 --group-by week --top 5
+python3 scripts/stats.py demo-archive --no-titles --json
+python3 scripts/stats.py demo-archive --format csv --out demo-stats.csv
+```
+
+- 可混合传入多个目录或单个 `.md` 文件，默认扫描 `~/.local/share/chat-export`。递归扫描跳过符号链接，按设备号和 inode 去重。显式路径不能含符号链接。无效参数或路径返回 2，空目录仍生成报告并返回 0。
+- `--source` 可重复或用逗号分隔，忽略大小写。`cursor` 匹配所有 Cursor 子来源，`cursor-cli` 只匹配该来源。按原始来源名分别统计。若脱敏后重名，按原名排序，从第二项起加上 ` #2`、` #3` 等后缀。`--since` 和 `--until` 沿用搜索的 UTC 闭区间规则，支持日期和纳秒精度 ISO 时间戳。时间缺失或无效的会话在有时间条件时排除，否则计入总量和 `undated_sessions`，不进入时间线或日期范围。
+- `--group-by day|week|month` 默认按月，按 UTC 日期升序显示有记录的时段。周使用 ISO 周年和周数，例如合成日期 `2027-01-01` 属于 `2026-W53`。最早和最晚时间保留原始写法。
+- 先检查文件头。分隔行必须恰为 `---`，各字段须符合 `key: value` 格式，只接受已知且不重复的字段。文件头损坏时跳过整个文件。正文沿用搜索的完整轮次解析规则。每轮去掉首尾空白后，非空提问和非空回复各算一条消息，同一回复块中的多段文字合计一条。跳过的轮次只计入 `skipped_turns`。每个中日韩表意文字、日文假名、韩文音节各算一词，其他连续的 Unicode 字母和数字算一词，内部可含下划线和组合标记。新收录字符的分类可能随 Python 自带的 Unicode 数据库版本变化。字符数按正文的 Unicode 码点计，含内部空格和换行，排除角色及轮次标记。
+- `files_scanned` 和 `skipped_files` 统计筛选前发现的候选文件和其中损坏或无法读取的文件。无法读取文件属性的候选也计入两项。`incomplete_sessions` 统计筛选后仅恢复了部分轮次或轮数不符的会话。警告只列数量。
+- `--top N` 默认列出前 10 个会话，设为 0 关闭榜单，不影响汇总。按消息数、词数、时间降序排列，未知时间排最后，再按会话 ID 和路径升序排列。`--no-titles` 省略标题，`--include-paths` 加入相对输入目录的路径，直接传入的文件只列文件名。标题、ID、来源和路径会尽力遮盖常见凭证、邮箱和绝对路径。为覆盖含空格的路径，可能一并隐藏同行后续文字。分享前仍须人工核对。
+- `--format text|markdown|json|csv` 默认输出纯文本。`--json` 等同于 `--format json`，不能与其他格式混用。JSON 版本为 1，无生成时间，包含筛选条件、总量、日期范围、来源、时间线、榜单和计数定义。筛选条件中的来源只记录去重后的数量 `source_count`。
+- CSV 以 `section` 区分行。`total` 用 `name,value` 记录总量、日期范围和 `warnings.*`。`source` 按来源列出 `source,sessions,messages,user_messages,assistant_messages,words,chars,earliest,latest`。`timeline` 使用 `period,sessions,messages,words`。`top` 包含 `rank,session_id,source,timestamp`、消息数及双方分项、词数、字符数和可选的 `title,path`。无关列留空，可能触发公式的文本前加单引号。
+- 默认写到标准输出。`--out FILE` 只能在输入目录及直接传入文件的父目录所覆盖的目录树之外新建文件。父目录须已存在，路径各级均不能是符号链接。此操作依赖 POSIX 目录描述符和硬链接语义（macOS/Linux）。先在同一目录写入权限为 0600 的临时文件，再原子创建目标硬链接并移除临时名称。已有或同时创建的目标均不会被覆盖。成功时标准输出为空。
+
 ## 支持的来源
 
 | 来源 | 读取位置（默认） | 单独运行 |
@@ -136,3 +157,7 @@ python3 scripts/search.py --regex 'rollback|revert' --source cursor --since 2026
 ```
 
 Use `python3 scripts/dossier.py deploy rollback --mask-pii` to print a Markdown dossier for a synthetic topic. Repeated `--query TERM` flags and positional terms must all match the same session. Recovered sessions carry `"incomplete": true` in JSON and an `Incomplete session` note in Markdown. Select exact IDs or archive-relative paths with repeated `--session` flags. Use `--format json --out bundle.json` to write a private file outside the archive. Safe output relies on POSIX filesystem features on macOS and Linux. Redaction is best effort. Review every export before sharing. **`--no-redact` disables both credential and PII masking and may expose secrets.**
+
+Use `python3 scripts/stats.py [PATH ...]` to summarize exported directories or Markdown files without printing message bodies. Filter by source or inclusive UTC dates, group by day, ISO week or month, and choose text, Markdown, JSON or CSV. Use `--top 0` to omit rankings or `--no-titles` to hide titles. Relative paths are opt-in with `--include-paths`. Malformed headers are skipped. JSON filters expose only `source_count` for source selectors. Sources with identical redacted labels stay separate, with numbered suffixes in original source order. Metadata masking covers common credentials, email addresses and absolute paths on a best-effort basis. Combining marks continue a word. Classification of newer characters can vary with Python’s Unicode database.
+
+`--out` requires POSIX directory descriptors and atomic hard-link creation (macOS/Linux). Choose an existing parent outside every input directory tree and every tree rooted at a direct input file’s parent. No path component may be a symlink. The report is published with mode 0600 and never overwrites an existing or concurrently created entry.
