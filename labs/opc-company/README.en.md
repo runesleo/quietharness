@@ -79,6 +79,22 @@ python3 tests/run.py
 
 All fixture paths above are relative to `labs/opc-company`. If an agent runs from the repository root, either `cd labs/opc-company` first or prefix the paths accordingly.
 
+## Initialize a company workspace
+
+Run these commands from `labs/opc-company`. The company, task and time are synthetic. The first command previews the workspace without creating files or directories. Add `--apply` to write it, then check governance.
+
+```bash
+python3 scripts/opc.py init demo-company --now 2026-01-02T03:04:05Z
+python3 scripts/opc.py init demo-company --now 2026-01-02T03:04:05Z --apply
+python3 scripts/opc.py audit demo-company --fail-on-warnings
+```
+
+`init` requires a POSIX filesystem with symlink-safe descriptor operations. Use a new or empty directory with no symlinks anywhere in the path. Avoid the reserved workspace name `tasks` because `lint` treats every JSON file there as a task. New directories use `0700` and JSON files use `0600`. An existing empty directory keeps its permissions.
+
+- `organization.json` derives its ID from the directory name unless you pass `--org-id`. The default roles in `roles.json` are `ops,product,research,content`. Customize them with `--roles ops,design`. Role IDs must be unique, 1–64 characters long and match `[a-z0-9][a-z0-9_-]*`.
+- The first role owns `tasks/first-milestone.json` and assigns it to `worker-a`. Customize it with `--starter-task-id`, `--starter-task-title`, `--starter-task-owner` (a configured role) and `--worker`. Use `--now 2026-01-02T03:04:05Z` to fix the update time, which defaults to current UTC. With `--no-starter-task`, both `tasks/` and `receipts/` start empty. This option conflicts with `--worker`, `--starter-task-id`, `--starter-task-title`, `--starter-task-owner` and `--now`.
+- Output defaults to Markdown. Use `--format text` for plain text or either `init --json` or `--json init` for a single JSON line with file details and self-check results. All initialization errors exit `1` with messages starting with `OPC_INIT_ERROR`.
+
 ## Daily company brief
 
 `brief` generates a Markdown standup with attention items, owner and worker workloads, and next actions. The tasks and timestamps below are synthetic.
@@ -174,7 +190,7 @@ The first command prints Markdown and exits `0`. Across four roles, two tasks an
 
 All commands accept `--json` after the subcommand name or at the end of the arguments, as in `python3 scripts/opc.py status examples/synthetic-company --json`. stdout contains one JSON object with `command`, `ok`, `exit_code`, and the usual stdout lines in `messages`. stderr stays empty. On success, `status` also includes the `status` object and `verify` includes `scope` (default `declarations_only`).
 
-After `--`, `--json` is a positional argument. With JSON output enabled, missing arguments and unknown options exit `2` with `error` set to `usage_error`. `--help` still prints help text. Plain output escapes characters the output encoding cannot represent.
+After `--`, `--json` is a positional argument. For commands other than `init` with JSON output enabled, missing arguments and unknown options exit `2` with `error` set to `usage_error`. `--help` still prints help text. Plain output escapes characters the output encoding cannot represent.
 
 Input errors exit `1`. Each JSON file is limited to 16 MiB. Strict verification hashes artifacts in chunks. Common reasons include `not_found`, `not_a_file`, `unreadable_json:<ExceptionName>`, and `not_an_object`.
 

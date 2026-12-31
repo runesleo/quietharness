@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 from __future__ import annotations
-import argparse, hashlib, json, math, os, re, secrets, stat, sys
+import argparse, hashlib, json, math, os, re, secrets, shlex, stat, sys
 from collections import Counter
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
@@ -54,6 +55,8 @@ def emit(args, code, messages, **details):
 
 
 def reject(args, errors):
+    if args.cmd == "init":
+        return emit(args, 1, ["OPC_INIT_ERROR " + review_line(error) for error in errors])
     if args.cmd == "portfolio" and not args.json:
         errors = [portfolio_error(error) for error in errors]
     elif args.cmd in ("review", "portfolio", "audit"):
@@ -674,7 +677,10 @@ def review_line(value):
 
 
 def report_field(value, markdown):
-    value = review_line(str(value))
+    return escape_field(review_line(str(value)), markdown)
+
+
+def escape_field(value, markdown):
     if markdown:
         return re.sub(r"([\\`*_\[\]<>|~]|^[#-])", r"\\\1", value)
     return value
@@ -918,6 +924,10 @@ def nonempty_strings(values):
 def audit_metadata(company, add):
     org = audit_record(company / "organization.json", "organization", add)
     roles = audit_record(company / "roles.json", "roles", add)
+    return audit_definitions(org, roles, add)
+
+
+def audit_definitions(org, roles, add):
     organization_id = None
     declared = None
     if org is not None:
@@ -1557,6 +1567,199 @@ def cmd_continuation(args):
         return reject(args, errors)
     return emit(args, 0, [f"OPC_CONTINUATION_PASS task={after.get('canonical_task_id')} scope={after.get('scope_id')} work_continuing={str(bool(after.get('work_continuing'))).lower()}"])
 
+INIT_ROLES = {
+    "ops": ("Operations", ["Coordinate work", "Check acceptance criteria"]),
+    "product": ("Product", ["Define milestones", "Test deliverables"]),
+    "research": ("Research", ["Gather evidence", "Verify sources"]),
+    "content": ("Content", ["Draft copy", "Check release readiness"]),
+}
+
+
+def init_role(key):
+    label = " ".join(re.split("[-_]+", key)).strip()
+    name, duties = INIT_ROLES.get(key, (label.title(), [f"Coordinate {label} work"]))
+    return dict(schema_version=1, role_id=key, name=name, owner=key + "-owner", responsibilities=duties)
+
+
+def init_files(args, target):
+    org_id = args.org_id
+    if org_id is None:
+        org_id = re.sub("[^a-z0-9_-]+", "-", target.name.lower())[:64].strip("-_") or "company"
+    roles = args.roles.split(",")
+    id_pattern = r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}"
+    if not re.fullmatch(id_pattern, org_id):
+        raise InputError("invalid_org_id")
+    if not all(re.fullmatch("[a-z0-9][a-z0-9_-]{0,63}", key) for key in roles):
+        raise InputError("invalid_role")
+    if len(set(roles)) != len(roles):
+        raise InputError("duplicate_role")
+    org = dict(schema_version=1, organization_id=org_id, roles=roles)
+    definitions = [init_role(key) for key in roles]
+    records = {"organization.json": org, "roles.json": definitions}
+
+    def fail_check(severity, code, *details):
+        raise InputError("self_check:" + code)
+
+    _, known, _ = audit_definitions(org, definitions, fail_check)
+    if args.no_starter_task:
+        if any(value is not None for value in (args.worker, args.starter_task_id, args.starter_task_title,
+                                               args.starter_task_owner, args.now)):
+            raise InputError("starter_task_option_conflict")
+    else:
+        if args.worker is None:
+            args.worker = "worker-a"
+        if args.starter_task_id is None:
+            args.starter_task_id = "first-milestone"
+        if args.starter_task_title is None:
+            args.starter_task_title = "First company milestone"
+        if not re.fullmatch(id_pattern, args.starter_task_id):
+            raise InputError("invalid_starter_task_id")
+        owner = roles[0] if args.starter_task_owner is None else args.starter_task_owner
+        if owner not in roles:
+            raise InputError("unknown_starter_task_owner")
+        for field in ("worker", "starter_task_title"):
+            value = getattr(args, field)
+            if not value.strip() or not value.isprintable():
+                raise InputError("invalid_" + field)
+        now = datetime.now(timezone.utc).replace(microsecond=0) if args.now is None else review_timestamp(args.now)
+        if now is None:
+            raise InputError("invalid_now")
+        task = dict(schema_version=1, id=args.starter_task_id, title=args.starter_task_title,
+                    status="active", owner=owner, primary_worker=args.worker, claimed_by=None,
+                    claimed_at=None, next_action="Define the milestone and its acceptance criteria.",
+                    updated_at=now.isoformat().replace("+00:00", "Z"), artifacts=[], decision_gate=None,
+                    hard_gates_pending=[], downstream_requires_ack=False)
+        filename = task["id"] + ".json"
+        errors = lint_task(task)
+        if errors:
+            raise InputError("self_check:" + errors[0])
+        audit_task(task, filename, known, now, 0, fail_check)
+        records["tasks/" + filename] = task
+    files = {name: (json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+             for name, record in records.items()}
+    if any(len(data) > JSON_LIMIT for data in files.values()):
+        raise InputError("too_large")
+    return org, files
+
+
+def write_init_file(directory, name, data, rollback):
+    # Publish the finished file without replacing a concurrent writer's entry.
+    temporary = ".opc-" + secrets.token_hex(16)
+    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(fd, 0o600)
+            stream.write(data)
+        os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+        rollback.callback(os.unlink, name, dir_fd=directory)
+    finally:
+        os.unlink(temporary, dir_fd=directory)
+
+
+def init_workspace(target, files, apply):
+    # Pin each directory so a path swap cannot redirect writes through a link.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as handles, ExitStack() as rollback:
+        def open_dir(parent, name):
+            fd = os.open(name, flags, dir_fd=parent)
+            handles.callback(os.close, fd)
+            return fd
+
+        def create_dir(parent, name):
+            mask = os.umask(0o077)
+            try:
+                os.mkdir(name, 0o700, dir_fd=parent)
+            finally:
+                os.umask(mask)
+            rollback.callback(os.rmdir, name, dir_fd=parent)
+            return open_dir(parent, name)
+
+        current = open_dir(None, target.anchor)
+        for index, part in enumerate(target.parts[1:], 1):
+            try:
+                current = open_dir(current, part)
+            except FileNotFoundError:
+                if ".." in target.parts[index:]:
+                    raise InputError("missing_parent_before_dotdot") from None
+                if not apply:
+                    return
+                current = create_dir(current, part)
+        if os.listdir(current):
+            raise InputError("target_not_empty")
+        if not apply:
+            return
+        tasks = create_dir(current, "tasks")
+        create_dir(current, "receipts")
+        for path, data in files.items():
+            folder, _, name = path.rpartition("/")
+            write_init_file(tasks if folder else current, name, data, rollback)
+        rollback.pop_all()
+
+
+def require_init_platform():
+    # CPython reports replace's renameat support under rename. listdir takes
+    # a descriptor directly, so its capability lives in supports_fd.
+    relative = ("open", "mkdir", "stat", "unlink", "link", "rmdir", "rename")
+    supported = getattr(os, "supports_dir_fd", set())
+    if (os.name != "posix" or not getattr(os, "O_DIRECTORY", 0) or not getattr(os, "O_NOFOLLOW", 0)
+            or not callable(getattr(os, "fchmod", None)) or not callable(getattr(os, "replace", None))
+            or any(getattr(os, name, None) not in supported for name in relative)
+            or getattr(os, "listdir", None) not in getattr(os, "supports_fd", set())
+            or os.link not in getattr(os, "supports_follow_symlinks", set())):
+        raise InputError("unsupported_platform")
+
+
+def init_path(target, markdown):
+    display = "".join(c if c.isprintable() else repr(c)[1:-1] for c in str(target))
+    return escape_field(display, markdown)
+
+
+def cmd_init(args):
+    require_init_platform()
+    if not args.target_dir:
+        raise InputError("missing_target")
+    # Keep the original components for the no-follow walk, including before "..".
+    target = Path.cwd() / args.target_dir
+    normalized = Path(os.path.normpath(target))
+    if normalized.name == "tasks":
+        raise InputError("reserved_target_name:tasks")
+    org, files = init_files(args, normalized)
+    try:
+        init_workspace(target, files, args.apply)
+    except OSError as exc:
+        raise InputError(f"target:{exc.strerror or type(exc).__name__}") from None
+
+    mode = "apply" if args.apply else "dry-run"
+    directories = ["tasks/", "receipts/"]
+    result = dict(mode=mode, applied=args.apply, target=str(target), organization_id=org["organization_id"],
+                  roles=org["roles"], starter_task_id=None if args.no_starter_task else args.starter_task_id,
+                  directories=directories, files=[dict(path=k, bytes=len(v)) for k, v in files.items()],
+                  self_check=True)
+    markdown = args.format == "markdown"
+    messages = ["# OPC init" if markdown else "OPC init", f"mode: {mode}",
+                f"target: {init_path(target, markdown)}", f"organization_id: {org['organization_id']}",
+                "roles: " + ", ".join(org["roles"]), "Created:" if args.apply else "Planned:"]
+    messages.extend("- " + name for name in directories + list(files))
+    if markdown:
+        messages.append("")
+    if args.apply:
+        messages.append("Next commands:")
+        if markdown:
+            messages.append("```bash")
+        indent = "" if markdown else "    "
+        quoted = shlex.quote(str(target))
+        if not str(target).isprintable():
+            # Bash byte escapes keep control characters out of the command.
+            quoted = "$'" + "".join(f"\\x{byte:02x}" for byte in os.fsencode(target)) + "'"
+        for command in ("lint", "status", "audit", "brief"):
+            messages.append(f"{indent}python3 scripts/opc.py {command} {quoted}")
+        if markdown:
+            messages.append("```")
+    else:
+        messages.append("Pass --apply to write the workspace.")
+    return emit(args, 0, messages, init=result)
+
+
 class UsageError(Exception):
     pass
 
@@ -1573,7 +1776,7 @@ class Parser(argparse.ArgumentParser):
         if sys.argv[1:2] == ["handoff"]:
             # argparse interpolates arbitrary raw or repr-escaped argv into errors.
             message = "invalid handoff arguments (see opc handoff --help)"
-        if json_requested(sys.argv[1:]):
+        if json_requested(sys.argv[1:]) or sys.argv[1:2] == ["init"]:
             raise UsageError(message)
         super().error(message)
 
@@ -1605,8 +1808,22 @@ def parse_args():
     p.add_argument("--fail-on-issues", action="store_true", help="exit 1 on receipt issues")
     p.set_defaults(fn=cmd_review)
     argv = sys.argv[1:]
-    if argv[:2] == ["--json", "audit"]:
-        argv[:2] = ["audit", "--json"]
+    if argv[:2] in (["--json", "audit"], ["--json", "init"]):
+        argv[:2] = [argv[1], "--json"]
+    if not argv or argv[0] in ("init", "-h", "--help"):
+        p = sp.add_parser("init", allow_abbrev=False, description="Preview or create a company workspace.")
+        p.add_argument("target_dir")
+        p.add_argument("--org-id", metavar="ID", help="default: slug derived from target_dir")
+        p.add_argument("--roles", default=",".join(INIT_ROLES), help="comma-separated IDs (default: %(default)s)")
+        p.add_argument("--worker")
+        p.add_argument("--starter-task-id", metavar="ID")
+        p.add_argument("--starter-task-title", metavar="TITLE")
+        p.add_argument("--starter-task-owner", metavar="ROLE", help="default: first role")
+        p.add_argument("--no-starter-task", action="store_true")
+        p.add_argument("--now", metavar="ISO", help="starter timestamp (default current UTC)")
+        p.add_argument("--apply", action="store_true", help="write the workspace (default: dry-run)")
+        p.add_argument("--format", choices=("markdown", "text"), default="markdown")
+        p.set_defaults(fn=cmd_init)
     if not argv or argv[0] in ("audit", "-h", "--help"):
         p = sp.add_parser("audit", description="Audit company governance and receipt closure read-only.")
         p.add_argument("company")
@@ -1643,6 +1860,8 @@ def parse_args():
     p.set_defaults(fn=cmd_portfolio)
     for parser in sp.choices.values():
         parser.add_argument("--json", action="store_true", help="print one JSON result on stdout")
+    if argv[:1] == ["init"]:
+        return ap.parse_args(argv)
     if argv[:1] == ["portfolio"] or argv[:2] == ["--json", "portfolio"]:
         leading_json = argv[0] == "--json"
         options = argv[(2 if leading_json else 1):end]
@@ -1684,11 +1903,14 @@ def main():
         args = parse_args()
         code = args.fn(args)
     except UsageError as exc:
-        code = emit(args, 2, [str(exc)], error="usage_error")
+        code = reject(args, [str(exc)]) if command == "init" else emit(args, 2, [str(exc)], error="usage_error")
     except InputError as exc:
         code = reject(args, [str(exc)])
     except Exception as exc:
-        code = emit(args, 1, [f"OPC_ERROR {type(exc).__name__}"], error="unexpected_error")
+        if command == "init":
+            code = reject(args, [type(exc).__name__])
+        else:
+            code = emit(args, 1, [f"OPC_ERROR {type(exc).__name__}"], error="unexpected_error")
     raise SystemExit(code)
 
 if __name__=="__main__": main()
