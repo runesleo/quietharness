@@ -67,9 +67,34 @@ cp hooks/*.py ~/.claude/hooks/
 [ -e ~/.claude/needs-me.md ] || [ -L ~/.claude/needs-me.md ] || cp examples/needs-me.example.md ~/.claude/needs-me.md
 ```
 
-Merge `env` and `hooks` from [`examples/settings.example.json`](examples/settings.example.json) into `~/.claude/settings.json` (append to existing events, do not overwrite them). The hooks are independent; install any subset.
+### Preview, merge and uninstall (Python 3.9+)
 
-One language switch for all three: `SESSION_HOOKS_LANG=en` or `zh` (default `en`).
+After copying the scripts, use [configure.py](scripts/configure.py) to merge into `~/.claude/settings.json` or merge the [example](examples/settings.example.json) by hand. The tool manages entries in groups without a specific matcher and preserves other settings and third-party hooks.
+
+```bash
+scripts/configure.py                              # read-only diff
+scripts/configure.py --apply                      # install all three
+scripts/configure.py --check                      # 0 in sync, 1 drift, 2 error
+scripts/doctor.py --strict
+scripts/configure.py --hooks needs-me,archive --lang zh --checklist ~/needs-me.md
+scripts/configure.py --hooks title --remove       # preview selective removal
+scripts/configure.py --remove --remove-env --apply
+```
+
+**Selection and paths**
+
+- `--hooks all` selects all hooks by default. A comma-separated list can mix short names and filenames. Duplicates are ignored. Use `needs-me` (`needs_me_surface.py`), `title` (`session_title_nudge.py`) or `archive` (`archive_readiness_nudge.py`).
+- `--settings` selects the settings file. `--hooks-dir` defaults to `~/.claude/hooks`. Updates and removal require a standalone invocation in the default or specified directory, under the corresponding event with an omitted or empty matcher. Pass the same custom directory again when uninstalling.
+- The tool preserves same-named scripts elsewhere, commands with trailing arguments or shell operations, and matcher-scoped hooks. Reports flag ambiguous names and identify events and matchers that may overlap an unrestricted installation. Review the preview to avoid duplicate runs.
+- `--python-bin` defaults to `python3`. Supply an existing interpreter path or a prefix such as `'~/venv/bin/python3 -I'` or `'/usr/bin/env /usr/bin/python3'`. Quote paths containing spaces inside a prefix. Keep `doctor.py` alongside the tool for shared command parsing.
+- Install with `--lang en|zh` and `--checklist` to set the language and checklist path. Omitted options preserve existing values, with initial defaults of `en` and `~/.claude/needs-me.md`. Use `~` or absolute paths. Passing a literal leading `$HOME` or `${HOME}` path component produces an error.
+
+**Writes and exit codes**
+
+- Read-only preview exits 0 even with changes. Read-only `--check` exits 0 when in sync and 1 on drift. `--apply` conflicts with `--check` and exits 0 on success. All modes limit JSON nesting to 64 levels and enforce 1 MiB each for the input file and the formatted settings before and after merging.
+- Only `--apply` writes. It uses `flock` on the parent directory to serialize cooperating writers in that directory. On changes it backs up existing settings to `settings.json.bak.<UTC timestamp>`, rechecks the original and replaces it atomically. `--no-backup` requires `--apply`.
+- `--remove` uninstalls selected hooks and keeps scripts and checklists. `--remove-env` requires `--remove`. It clears `SESSION_HOOKS_LANG` only when no remaining command mentions any hook script, and `NEEDS_ME_PATH` only when removing `needs-me` with no remaining references to its script.
+- `--format text|markdown|merged-json|json` defaults to text. `merged-json` prints only the resulting settings. `json` prints the full report. `--json` aliases `--format json` and conflicts with every other format. Output is UTF-8. Argument, settings and processing errors exit 2 with empty stdout and a plain-text diagnostic on stderr, even in JSON modes. No machine-readable report is available on these errors. Check diffs and reports for private settings before sharing.
 
 ---
 
@@ -163,7 +188,7 @@ Not a task system, a reminder service or an archiving tool. Each hook does one t
 
 ## Verified
 
-`python3 tests/run.py` feeds synthetic events with a throwaway HOME; all 73 cases pass (`SESSION_HOOKS_TESTS_OK 73`). The author runs all three hooks daily. This shows the hook behaviour is repeatable, not that your Claude Code version sends the same event fields.
+`python3 tests/run.py` feeds synthetic events with a throwaway HOME; all 79 cases pass (`SESSION_HOOKS_TESTS_OK 79`). The author runs all three hooks daily. This shows the hook behaviour is repeatable, not that your Claude Code version sends the same event fields.
 
 ## Roadmap
 

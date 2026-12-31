@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
+import shlex
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 LAB = Path(__file__).resolve().parents[1]
 HOOKS = LAB / "hooks"
@@ -1194,6 +1197,343 @@ def inspect_usage_errors():
                  ("--stale-days", "-1"), ("--stale-days", "nan"), ("--stale-days", "inf"),
                  ("--format", "bad"), ("--format", "text", "--json"), ("--session", " "), ("--checklist", "")):
         inspect_state(TMP, *args, code=2, usage=True)
+
+
+# ---------- configure.py ----------
+
+def configure(home, *args, code=0, output="json"):
+    command = [sys.executable, str(LAB / "scripts/configure.py"), *map(str, args)]
+    if output == "json":
+        command.append("--json")
+    proc = subprocess.run(command, env={"HOME": str(home), "PATH": os.environ.get("PATH", os.defpath)},
+                          cwd=LAB, capture_output=True, text=True, timeout=10)
+    expect(proc.returncode == code, (args, proc.returncode, proc.stdout, proc.stderr))
+    if code == 2:
+        expect(proc.stderr and "Traceback" not in proc.stderr and not proc.stdout, proc)
+        return
+    expect(not proc.stderr, proc.stderr)
+    return json.loads(proc.stdout) if output == "json" else proc.stdout
+
+
+@case
+def configure_fresh_and_doctor():
+    home = Path(TMP).resolve() / "configure-fresh"
+    path = home / ".claude/settings.json"
+    example = json.loads((LAB / "examples/settings.example.json").read_bytes())
+    preview = configure(home)
+    expect(preview["merged_settings"] == example and len(preview["changes"]["added"]) == 4, preview)
+    expect(preview["changed"] and not preview["applied"] and not preview["settings_existed"], preview)
+    expect(configure(home, "--check", code=1) == preview, preview)
+    expect(not configure(home, "--remove", "--apply")["changed"] and not home.exists(), home)
+    result = configure(home, "--apply")
+    expect(result["applied"] and result["backup_path"] is None and json.loads(path.read_bytes()) == example, result)
+    inode = path.stat().st_ino
+    for action in ("--check", "--apply"):
+        data = configure(home, action)
+        expect(not data["changed"] and not data["diff"] and len(data["changes"]["already_present"]) == 4, data)
+    expect(path.stat().st_ino == inode and list(path.parent.iterdir()) == [path], path)
+    (path.parent / "hooks").symlink_to(HOOKS)
+    (path.parent / "needs-me.md").write_bytes(EXAMPLE.read_bytes())
+    audit = doctor("--strict", env={"HOME": str(home)})
+    expect(audit["status"] == "ok" and audit["summary"]["fail"] == audit["summary"]["warn"] == 0, audit)
+    removed = configure(home, "--remove", "--remove-env", "--apply")
+    expect(json.loads(path.read_bytes()) == {} and len(removed["changes"]["removed"]) == 4, removed)
+    expect(not configure(home, "--remove", "--remove-env", "--check")["changed"], removed)
+
+
+@case
+def configure_preserves_other_settings():
+    home = Path(TMP).resolve() / "configure-rich"
+    home.mkdir()
+    path = home / "custom.json"
+    config = settings_for("python3 other.py needs_me_surface.py")
+    config.update(model="synthetic", permissions={"allow": ["Read"]}, custom=[1, None],
+                  env={"OTHER": "保留", "SESSION_HOOKS_LANG": "zh", "NEEDS_ME_PATH": "~/custom.md"})
+    events = config["hooks"]
+    events["SessionStart"] = [{"matcher": "startup", "hooks": [{"type": "command", "command": "other"}]}]
+    events["Stop"] = [{"hooks": [{"type": "command", "command": "broken '"}]}]
+    events["Notification"] = [{"hooks": [{"type": "prompt", "prompt": "synthetic"}]}]
+    raw = json.dumps(config, ensure_ascii=False).encode("utf-8-sig")
+    path.write_bytes(raw)
+    path.chmod(0o640)
+    inode = path.stat().st_ino
+    args = ("--settings", path)
+    plan = configure(home, *args)
+    expect(path.read_bytes() == raw and list(home.iterdir()) == [path], plan)
+    result = configure(home, *args, "--apply")
+    backup = Path(result["backup_path"])
+    expect(backup.read_bytes() == raw and backup.name.startswith("custom.json.bak."), backup)
+    expect(path.stat().st_ino != inode and path.stat().st_mode & 0o777 == 0o640, path)
+    merged = json.loads(path.read_bytes())
+    expect(merged == plan["merged_settings"] and result["preserved_other_hooks"] == 4, result)
+    expect(merged["env"] == config["env"] and merged["hooks"]["SessionStart"][0] == events["SessionStart"][0], merged)
+    expect(len(merged["hooks"]["UserPromptSubmit"][0]["hooks"]) == 3, merged)
+    configure(home, *args, "--remove", "--apply", "--no-backup")
+    expect(json.loads(path.read_bytes()) == config and len(list(home.iterdir())) == 2, path)
+
+
+@case
+def configure_select_update_and_remove():
+    home = Path(TMP).resolve() / "configure-selection"
+    path = home / ".claude/settings.json"
+    configure(home, "--hooks", "needs-me,archive", "--apply")
+    initial = json.loads(path.read_bytes())
+    entries = initial["hooks"]["UserPromptSubmit"][0]["hooks"]
+    expect(len(entries) == 1, entries)
+    entries[0].update(command="/opt/python3.9 ~/.claude/hooks/needs_me_surface.py", timeout=2, extra=True)
+    initial["hooks"]["UserPromptSubmit"].append({"hooks": [{"type": "command", "command": "~/.claude/hooks/needs_me_surface.py"}]})
+    path.write_text(json.dumps(initial))
+    folder = home / "hooks with ' and $"
+    args = ("--hooks", "needs_me_surface.py,archive", "--lang", "zh", "--hooks-dir", folder,
+            "--checklist", EXAMPLE, "--python-bin", "python3 -I")
+    result = configure(home, *args, "--apply")
+    data = result["merged_settings"]
+    expect(len(result["changes"]["updated"]) == 3 and result["warnings"], result)
+    expect(len(data["hooks"]["UserPromptSubmit"]) == 1, data)
+    entry = data["hooks"]["UserPromptSubmit"][0]["hooks"][0]
+    expect(entry["extra"] and entry["timeout"] == 10, entry)
+    expect(shlex.split(entry["command"]) == ["python3", "-I", str(folder / "needs_me_surface.py")], entry)
+    expect(data["env"] == {"SESSION_HOOKS_LANG": "zh", "NEEDS_ME_PATH": str(EXAMPLE)}, data)
+    configure(home, *args, "--check")
+    result = configure(home, "--hooks-dir", folder, "--hooks", "needs-me", "--remove", "--remove-env", "--apply")
+    data = result["merged_settings"]
+    expect(data["env"] == {"SESSION_HOOKS_LANG": "zh"} and list(data["hooks"]) == ["Stop"], data)
+    expect(configure(home, "--hooks-dir", folder, "--remove", "--remove-env")["merged_settings"] == {}, data)
+
+
+@case
+def configure_atomic_failure_and_backup_collision():
+    home = Path(TMP).resolve() / "configure-atomic"
+    home.mkdir()
+    path = home / "settings.json"
+    path.write_bytes(b"{}")
+    with patch.object(sys, "path", [str(LAB / "scripts"), *sys.path]):
+        module = runpy.run_path(str(LAB / "scripts/configure.py"))
+    with module["parent_directory"](home, True, False) as directory:
+        original = module["snapshot"](path.name, directory)
+        replace = module["replace_settings"]
+        with patch.object(os, "replace", side_effect=OSError("synthetic failure")):
+            try:
+                replace(directory, path, original, b"{}", b"{ }", False)
+            except OSError as exc:
+                expect(str(exc) == "synthetic failure", exc)
+            else:
+                raise AssertionError("expected replacement failure")
+        expect(path.read_bytes() == b"{}" and list(home.iterdir()) == [path], path)
+        render_failure = Mock(side_effect=ValueError("synthetic render failure"))
+        try:
+            replace(directory, path, original, b"{}", b"{ }", False, render_failure)
+        except ValueError as exc:
+            expect(str(exc) == "synthetic render failure", exc)
+        else:
+            raise AssertionError("expected rendering failure")
+        expect(path.read_bytes() == b"{}" and list(home.iterdir()) == [path], path)
+        with patch.dict(replace.__globals__, datetime=Mock()) as namespace:
+            namespace["datetime"].now.return_value.strftime.return_value = ".bak.synthetic"
+            occupied = home / "settings.json.bak.synthetic"
+            occupied.write_bytes(b"existing")
+            backup = replace(directory, path, original, b"{}", b"{ }", True)
+            expect(backup == str(occupied) + ".1" and Path(backup).read_bytes() == b"{}", backup)
+            expect(occupied.read_bytes() == b"existing" and path.read_bytes() == b"{ }", occupied)
+
+
+@case
+def configure_reports_and_usage():
+    home = Path(TMP) / "configure-reports"
+    report = configure(home)
+    expect(json.loads(configure(home, "--format", "json", output=None)) == report, report)
+    merged = configure(home, "--format", "merged-json", output=None)
+    expect(merged == json.dumps(report["merged_settings"], indent=2) + "\n", merged)
+    for fmt in ("text", "markdown"):
+        text = configure(home, "--format", fmt, output=None)
+        expect(report["diff"] in text and "added: 4" in text and ("```diff" in text) == (fmt == "markdown"), text)
+    for args in (("--apply", "--check"), ("--format", "text"), ("--remove-env",), ("--no-backup",),
+                 ("--hooks", "missing"), ("--format", "merged-json"), ("--format", "markdown"), ("--hooks", "title,missing"), ("--hooks", ""), ("--python-bin", " "),
+                 ("--python-bin", "python\ncmd"), ("--python-bin", "python\x1b"), ("--app",)):
+        configure(home, *args, code=2)
+    expect(not home.exists(), home)
+
+
+@case
+def configure_rejects_unsafe_input():
+    home = Path(TMP).resolve() / "configure-invalid"
+    home.mkdir()
+    path = home / "settings.json"
+    for raw in (b"{", b"null", b"[]", b'{"env":[]}', b'{"hooks":null}', b'{"hooks":{"Stop":[{}]}}',
+                b'{"x":1,"x":2}', b'{"x":NaN}', b"\xff", b"{}" + b" " * (1024 * 1024 - 1)):
+        path.write_bytes(raw)
+        configure(home, "--settings", path, "--apply", code=2)
+        expect(path.read_bytes() == raw and list(home.iterdir()) == [path], path)
+    path.write_bytes(b"{}")
+    link = home / "link"
+    link.symlink_to(path)
+    parent = home / "parent"
+    parent.symlink_to(home)
+    fifo = home / "fifo"
+    os.mkfifo(fifo)
+    for target in (link, home, fifo):
+        configure(home, "--settings", target, code=2)
+        configure(home, "--settings", target, "--apply", code=2)
+    configure(home, "--settings", parent / "nested/settings.json", "--apply", code=2)
+    expect(path.read_bytes() == b"{}" and not (home / "nested").exists(), path)
+
+
+@case
+def configure_preserves_ambiguous_commands():
+    home = Path(TMP).resolve() / "configure-ambiguous"
+    home.mkdir()
+    path = home / "settings.json"
+    base = "python3 ~/.claude/hooks/session_title_nudge.py"
+    commands = ["python3 /opt/unrelated/session_title_nudge.py", "session_title_nudge.py",
+                "python3 '~/.claude/hooks/session_title_nudge.py'", "python3 other.py session_title_nudge.py"]
+    commands += [base + tail for tail in (" --verbose", " --verbose; echo done", ";true", "|cat",
+                                         "&&true", ">out", " 2>&1", "<in", " # note", "\ntrue", " &")]
+    commands += ["(" + base + ")", "echo test; " + base, base + " $(true)"]
+    entries = [dict(type="command", command=cmd) for cmd in commands]
+    entries.append(dict(type="prompt", prompt="Synthetic example"))
+    config = {"env": {"SESSION_HOOKS_LANG": "en"},
+              "hooks": {"UserPromptSubmit": [{"hooks": entries}]}}
+    path.write_text(json.dumps(config))
+    args = ("--settings", path, "--hooks", "session_title_nudge.py", "--apply")
+    report = configure(home, *args)
+    merged = report["merged_settings"]["hooks"]["UserPromptSubmit"][0]["hooks"]
+    expect(merged[:-1] == entries and merged[-1]["command"] == base, merged)
+    expect(len(report["warnings"]) == len(commands) and "unmanaged" in report["warnings"][0], report)
+    removed = configure(home, *args, "--remove", "--remove-env")
+    expect(removed["merged_settings"] == config and json.loads(path.read_bytes()) == config, removed)
+
+
+@case
+def configure_wrappers_and_scopes():
+    home = Path(TMP).resolve() / "configure-wrappers"
+    home.mkdir()
+    path = home / "settings.json"
+    script = "python3 -I -- ~/.claude/hooks/./needs_me_surface.py"
+    entries = [dict(type="command", command=prefix + script)
+               for prefix in ("env -u X ", "env --unset X env -i ", "env --ignore-environment X=Y ",
+                              "env --unset=X -- env X=Y ")]
+    scoped = {"matcher": "startup", "hooks": [entries[0]]}
+    env = {"SESSION_HOOKS_LANG": "zh", "NEEDS_ME_PATH": "~/list"}
+    config = {"env": env, "hooks": {"SessionStart": [scoped], "UserPromptSubmit": [{"hooks": entries}]}}
+    path.write_text(json.dumps(config))
+    args = ("--settings", path, "--hooks", "needs-me")
+    report = configure(home, *args)
+    changes = report["changes"]
+    expect(len(changes["removed"]) == 3 and changes["updated"] == ["UserPromptSubmit/needs-me"], report)
+    expect(changes["added"] == ["SessionStart/needs-me"], report)
+    expect(any(all(s in w for s in ("SessionStart", "startup", "overlap")) for w in report["warnings"]), report)
+    expect(report["merged_settings"]["hooks"]["SessionStart"][0] == scoped, report)
+    removal = (*args, "--remove", "--remove-env")
+    expect(configure(home, *removal)["merged_settings"] == {"env": env, "hooks": {"SessionStart": [scoped]}}, config)
+    del config["hooks"]["SessionStart"]
+    path.write_text(json.dumps(config))
+    expect(configure(home, *removal)["merged_settings"] == {}, config)
+    entries[0]["command"] += "; true"
+    path.write_text(json.dumps(config))
+    expect(configure(home, *removal)["merged_settings"]["env"] == env, config)
+
+
+@case
+def configure_prefixes_and_home_paths():
+    home = Path(TMP).resolve() / "configure-prefix"
+    binary = home / "venv/bin/python3"
+    spaced = home / "with spaces/python3"
+    for executable in (binary, spaced):
+        executable.parent.mkdir(parents=True)
+        executable.symlink_to(sys.executable)
+    for prefix, expected in (("~/venv/bin/python3 -I", [str(binary), "-I"]),
+                             ("/usr/bin/env /usr/bin/python3", ["/usr/bin/env", "/usr/bin/python3"]),
+                             (str(spaced), [str(spaced)]), (shlex.quote(str(spaced)) + " -I", [str(spaced), "-I"])):
+        args = ("--python-bin", prefix, "--hooks-dir", HOOKS, "--checklist", EXAMPLE)
+        result = configure(home, *args, "--apply")
+        command = result["merged_settings"]["hooks"]["Stop"][0]["hooks"][0]["command"]
+        expect(shlex.split(command) == expected + [str(HOOKS / "archive_readiness_nudge.py")], command)
+        configure(home, *args, "--check")
+        doctor("--strict", env={"HOME": str(home)})
+    for flag in ("--hooks-dir", "--checklist"):
+        for value in ("$HOME", "${HOME}", "$HOME/hooks", "${HOME}/list"):
+            configure(home, flag, value, code=2)
+    configure(home, "--python-bin", "python3 -c", code=2)
+
+
+@case
+def configure_validates_before_mutation():
+    home = Path(TMP).resolve() / "configure-structure"
+    home.mkdir()
+    path = home / "settings.json"
+    entry = dict(type="command", command="python3 ~/.claude/hooks/session_title_nudge.py")
+    invalid = [{"env": {key: value}} for key, value in
+               (("SESSION_HOOKS_LANG", 7), ("NEEDS_ME_PATH", None), ("OTHER", False), ("NEEDS_ME_PATH", " "))]
+    for group in ({"matcher": None, "hooks": [entry]}, {"matcher": 1, "hooks": [entry]}, {"hooks": []},
+                  {"hooks": [42]}, {"hooks": [{}]}, {"hooks": [dict(entry, timeout=False)]},
+                  {"hooks": [dict(entry, command=" ")]}):
+        invalid.append({"hooks": {"UserPromptSubmit": [group]}})
+    for config in invalid:
+        raw = json.dumps(config).encode()
+        path.write_bytes(raw)
+        for mode in ("--check", "--apply"):
+            configure(home, "--settings", path, "--remove", mode, code=2)
+        expect(path.read_bytes() == raw and list(home.iterdir()) == [path], config)
+
+
+@case
+def configure_bounds_formatted_settings():
+    home = Path(TMP).resolve() / "configure-limits"
+    home.mkdir()
+    path = home / "settings.json"
+    for raw in (b'{"x":' + b'[' * 64 + b']' * 64 + b'}',
+                b'{"x":[' + b'0,' * 180000 + b'0]}',
+                b'{"x":"' + b'a' * (1024 * 1024 - 100) + b'"}'):
+        path.write_bytes(raw)
+        for mode in ((), ("--check",), ("--apply",)):
+            configure(home, "--settings", path, *mode, code=2)
+        expect(path.read_bytes() == raw and list(home.iterdir()) == [path], path)
+
+
+@case
+def configure_ascii_output():
+    home = Path(TMP).resolve() / "configure-ascii"
+    for fmt in ("json", "merged-json", "text", "markdown"):
+        for mode in ([], ["--apply"]):
+            checklist = "~/中文-" + fmt
+            proc = subprocess.run([sys.executable, LAB / "scripts/configure.py", "--format", fmt,
+                                   "--checklist", checklist, *mode], capture_output=True, timeout=10,
+                                  env=dict(os.environ, HOME=str(home), PYTHONIOENCODING="ascii"))
+            expect(proc.returncode == 0 and not proc.stderr, proc)
+            if fmt.endswith("json"):
+                data = json.loads(proc.stdout)
+                merged = data.get("merged_settings", data)
+                expect(merged["env"]["NEEDS_ME_PATH"] == checklist, data)
+            else:
+                expect(checklist in proc.stdout.decode(), proc)
+            if mode:
+                expect(json.loads((home / ".claude/settings.json").read_bytes())["env"]["NEEDS_ME_PATH"] == checklist, proc)
+
+
+@case
+def configure_concurrent_apply():
+    import fcntl
+
+    home = Path(TMP).resolve() / "configure-concurrent"
+    home.mkdir()
+    path = home / "settings.json"
+    path.write_text("{}")
+    fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        processes = [subprocess.Popen([sys.executable, LAB / "scripts/configure.py", "--settings", path,
+                                       "--apply", "--hooks", hook, "--json"], stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, env=dict(os.environ, HOME=str(home)))
+                     for hook in ("title", "archive", "needs-me")]
+        time.sleep(0.4)
+        expect(all(p.poll() is None for p in processes) and path.read_text() == "{}", processes)
+    finally:
+        os.close(fd)
+    for proc in processes:
+        out, err = proc.communicate(timeout=10)
+        expect(proc.returncode == 0 and json.loads(out)["applied"] and not err, (out, err))
+    configure(home, "--settings", path, "--check")
+    expect(len(list(home.glob("settings.json.bak.*"))) == 3, path)
 
 
 def main():

@@ -68,9 +68,34 @@ cp hooks/*.py ~/.claude/hooks/
 [ -e ~/.claude/needs-me.md ] || [ -L ~/.claude/needs-me.md ] || cp examples/needs-me.example.md ~/.claude/needs-me.md
 ```
 
-然后把 [`examples/settings.example.json`](examples/settings.example.json) 里的 `env` 和 `hooks` 合并进 `~/.claude/settings.json`（已有同名事件就把条目追加进去，不要整段覆盖）。三个钩子互相独立，只装其中一个也行。
+### 预览、合并与卸载（Python 3.9+）
 
-所有钩子共用一个语言开关：`SESSION_HOOKS_LANG=zh` 或 `en`（默认 `en`）。
+复制脚本后，用 [configure.py](scripts/configure.py) 合并到 `~/.claude/settings.json`，也可以手动合并[示例](examples/settings.example.json)。工具只管理没有指定匹配条件的钩子组，保留其他设置和第三方钩子。
+
+```bash
+scripts/configure.py                              # 只读预览差异
+scripts/configure.py --apply                      # 安装全部三个钩子
+scripts/configure.py --check                      # 一致返回 0，有差异返回 1，出错返回 2
+scripts/doctor.py --strict
+scripts/configure.py --hooks needs-me,archive --lang zh --checklist ~/needs-me.md
+scripts/configure.py --hooks title --remove       # 预览单独卸载
+scripts/configure.py --remove --remove-env --apply
+```
+
+**选择和路径**
+
+- `--hooks all`（默认）选择全部钩子。也可用逗号分隔短名或完整文件名，混用时自动去重。对应关系为 `needs-me`（`needs_me_surface.py`）、`title`（`session_title_nudge.py`）、`archive`（`archive_readiness_nudge.py`）。
+- `--settings` 指定配置文件。`--hooks-dir` 默认是 `~/.claude/hooks`。仅当脚本位于默认目录或指定目录、事件对应、匹配条件为空或省略且命令独立运行时，工具才会更新或移除它。卸载自定义目录中的钩子时请再次指定该目录。
+- 其他目录中的同名脚本、带尾随参数或复合命令的条目以及有匹配条件的钩子均保留。报告会提示同名条目和匹配范围可能重叠的事件及条件。应用前请检查预览，避免同一事件重复执行。
+- `--python-bin` 默认为 `python3`，支持已有的解释器路径或命令前缀，例如 `'~/venv/bin/python3 -I'` 或 `'/usr/bin/env /usr/bin/python3'`。前缀中含空格的路径须单独加引号。请保留同目录下的 `doctor.py`，两个工具共用命令解析逻辑。
+- 安装时可用 `--lang en|zh` 和 `--checklist` 设置语言和清单路径。省略时保留已有值，首次默认使用 `en` 和 `~/.claude/needs-me.md`。路径请用 `~` 或绝对路径，直接传入以字面量 `$HOME` 或 `${HOME}` 开头的路径会报错。
+
+**写入和退出码**
+
+- 默认只读预览，有差异也返回 0。`--check` 只读，一致返回 0，有差异返回 1。`--apply` 与 `--check` 互斥，成功返回 0。所有模式均限制 JSON 嵌套最多 64 层，原文件和合并前后格式化的配置各不超过 1 MiB。
+- 只有 `--apply` 写入。它用 `flock` 锁定父目录，串行处理同目录下的配置变更。发生变更时先将已有文件备份到 `settings.json.bak.<UTC时间>`，再检查原文件并原子替换。`--no-backup` 仅可与 `--apply` 同用。
+- `--remove` 卸载所选钩子，保留脚本和清单。`--remove-env` 仅可与 `--remove` 同用。仅当没有剩余命令提及相应脚本时才清理 `SESSION_HOOKS_LANG`（所有钩子）和 `NEEDS_ME_PATH`（卸载 `needs-me` 时）。
+- `--format text|markdown|merged-json|json` 默认输出文本。`merged-json` 仅输出合并后的配置，`json` 输出完整报告。`--json` 等价于 `--format json`，与其他格式冲突。输出采用 UTF-8。参数、配置或处理错误返回 2，标准输出为空，诊断文本写入标准错误，即使指定 JSON 也没有机器可读报告。差异和报告可能含私人配置，分享前请检查。
 
 ---
 
@@ -164,7 +189,7 @@ cp hooks/*.py ~/.claude/hooks/
 
 ## 已验证
 
-`python3 tests/run.py` 用临时 HOME 喂合成事件，73 个用例全部通过（`SESSION_HOOKS_TESTS_OK 73`）。三个钩子作者每天在用；这证明的是钩子行为可重复，不代表在你的 Claude Code 版本上一定拿得到同样的事件字段。
+`python3 tests/run.py` 用临时 HOME 喂合成事件，79 个用例全部通过（`SESSION_HOOKS_TESTS_OK 79`）。三个钩子作者每天在用；这证明的是钩子行为可重复，不代表在你的 Claude Code 版本上一定拿得到同样的事件字段。
 
 ## 接下来
 

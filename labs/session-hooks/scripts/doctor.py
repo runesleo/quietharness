@@ -117,6 +117,16 @@ def unwrap_env(tokens):
     return tokens[index:]
 
 
+def python_script_index(tokens):
+    index = 1
+    while index < len(tokens) and re.fullmatch(r"-[BuIEsSObdPqvRix]+", tokens[index]):
+        index += 1
+    terminated = tokens[index:index + 1] == ["--"]
+    if terminated:
+        index += 1
+    return index, terminated
+
+
 def shebang_interpreter(header):
     line, newline, _ = header.partition(b"\n")
     if not line.startswith(b"#!") or (not newline and len(header) == HEADER_LIMIT):
@@ -238,12 +248,7 @@ class Audit:
         else:
             self.add("command.executable", "pass", "command", target, f"Executable found: {program}")
         if python:
-            index = 1
-            while index < len(tokens) and re.fullmatch(r"-[BuIEsSObdPqvRix]+", tokens[index]):
-                index += 1
-            terminated = tokens[index:index + 1] == ["--"]
-            if terminated:
-                index += 1
+            index, terminated = python_script_index(tokens)
             if index >= len(tokens) or not tokens[index] or (not terminated and tokens[index].startswith("-")):
                 self.add("command.script", "fail", "command", target, "Expected a Python script path.",
                          "Use python3 followed by the hook file.")
