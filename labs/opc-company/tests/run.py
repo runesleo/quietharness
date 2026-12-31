@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import errno, io, stat
 import runpy
 from unittest.mock import patch
 from itertools import permutations
@@ -1508,6 +1509,309 @@ with tempfile.TemporaryDirectory() as temp:
             raise AssertionError("concurrent file replaced")
     assert list(real.iterdir()) == [real / "roles.json"]
     assert (real / "roles.json").read_text() == "keep"
+
+# Synthetic lifecycle records and reference times only.
+def task_result(args, code=0, leading=False):
+    flags = ["--json", "task", *args] if leading else ["task", *args, "--json"]
+    proc = subprocess.run([sys.executable, OPC, *flags], capture_output=True)
+    assert proc.returncode == code and not proc.stderr and len(proc.stdout.splitlines()) == 1, (flags, proc)
+    result = json.loads(proc.stdout)
+    assert result["command"] == "task" and result["ok"] == (code == 0) and result["exit_code"] == code
+    if code == 1:
+        assert all(line.startswith("OPC_TASK_REJECT ") for line in result["messages"]), result
+    elif code == 2:
+        assert result["error"] == "usage_error"
+    return result
+
+
+with tempfile.TemporaryDirectory(prefix="opc-synthetic-task-") as tmp:
+    root = Path(tmp).resolve()
+    workspace = root / "demo"
+    run(["init", workspace, "--no-starter-task", "--apply"], 0)
+    tasks, receipts = workspace / "tasks", workspace / "receipts"
+    tasks.rmdir()
+    receipts.rmdir()
+    stamp = "2026-01-02T03:04:05Z"
+    gate = dict(schema_version=1, gate_id="check", kind="human_approval", status="OPEN", evidence=["draft"])
+    add = ["add", workspace, "--id", "demo", "--owner", "ops", "--next-action", "Draft"]
+    update = ["update", workspace, "demo"]
+    fail = ["failover", workspace, "demo", "--to-worker", "second"]
+    receipt = ["receipt", workspace, "demo", "--receipt-id", "done", "--worker", "second", "--outcome"]
+    completed = receipt + ["completed"]
+    proof = ["--artifact", "report", "--validation", "Reviewed", "--owner-writeback"]
+    task_file = tasks / "demo.json"
+    receipt_file = receipts / "done.json"
+
+    def reject_change(flags, reason="", code=1):
+        original = snapshot(root)
+        result = task_result([*flags, "--apply"], code)
+        assert reason in " ".join(result["messages"]), result
+        assert original == snapshot(root)
+        return result["messages"]
+
+    def apply_preview(flags, path):
+        flags = [*flags, "--now", stamp]
+        original = snapshot(root)
+        preview = task_result(flags, leading=True)
+        assert preview == task_result(flags)
+        assert preview["mode"] == "dry-run" and not preview["applied"]
+        assert preview["path"] == str(path) and preview["action"] == flags[0]
+        output = run(["task", *flags], 0)
+        assert output == "\n".join(preview["messages"]) + "\n" and str(path) in output
+        field = "receipt" if flags[0] == "receipt" else "task"
+        inode = path.stat().st_ino if path.exists() else None
+        if inode is None:
+            assert json.loads(output.split("\n", 1)[1]) == preview[field]
+        else:
+            assert "\n--- " in output and "\n+++ " in output and "\n@@ " in output
+        assert original == snapshot(root)
+        result = task_result([*flags, "--apply"])
+        assert result["mode"] == "apply" and result["applied"]
+        assert path.stat().st_ino != inode and path.stat().st_mode & 0o777 == 0o600
+        assert path.parent.stat().st_mode & 0o777 == 0o700 and not list(path.parent.glob(".opc-*"))
+        assert json.loads(path.read_text()) == preview[field] == result[field]
+        return result[field]
+
+    reject_change(add + ["--claim"], "claim_requires_worker")
+    reject_change(add + ["--owner", "missing"], "unknown_task_owner")
+    for bad_id in ("../outside", "", "a" * 65, ".hidden", "a/b"):
+        reject_change(add + ["--id", bad_id], "invalid_task_id")
+        reject_change(completed + ["--receipt-id", bad_id], "invalid_receipt_id")
+    for flag, value in (("--worker", " "), ("--title", "\n"), ("--next-action", ""),
+                        ("--artifact", "x\t"), ("--hard-gate", " "), ("--now", "yesterday"),
+                        ("--now", "2026-01-01T00:00:00.1234567Z")):
+        reject_change(add + [flag, value], "invalid_")
+    for value in ("{", "[]", '{"reason":"check"}', json.dumps(dict(gate, extra=True)),
+                  json.dumps(dict(gate, schema_version=True)), json.dumps(dict(gate, gate_id="")),
+                  json.dumps(dict(gate, evidence=[1])), json.dumps(dict(gate, kind="other")),
+                  json.dumps(dict(gate, status="other"))):
+        reject_change(add + ["--decision-gate", value], "invalid_")
+    reject_change(add + ["--app"], code=2)
+    reject_change(add + ["--status", "archived"], code=2)
+    for flags in (update + ["--title", "test"], fail, completed):
+        reject_change(flags, "task_not_found")
+    assert not tasks.exists() and not receipts.exists()
+
+    # Closed stdout must fail before directory creation, even in JSON mode.
+    for flags in (update, add + ["--json"], add + ["--apply"], add + ["--apply", "--json"]):
+        proc = subprocess.run([sys.executable, OPC, "task", *flags], capture_output=True,
+                              preexec_fn=lambda: os.close(1))
+        assert proc.returncode == 1 and proc.stderr == b"OPC_OUTPUT_ERROR stdout_unavailable\n", proc
+    assert not tasks.exists()
+    closed = io.StringIO()
+    closed.close()
+    for stream in (None, closed, io.StringIO()):
+        with patch.object(sys, "stdout", stream), patch.object(sys, "stderr", io.StringIO()) as err:
+            if stream is not None and not stream.closed:
+                with patch.object(stream, "write", side_effect=BrokenPipeError):
+                    assert module["emit"](module["argparse"].Namespace(json=False), 0, ["result"]) == 1
+            else:
+                assert module["reject"](module["argparse"].Namespace(cmd="task", json=False), ["bad"]) == 1
+            assert "stdout_unavailable" in err.getvalue()
+
+    separators = "a\u2028b\u2029c"
+    unicode_gate = json.dumps(dict(gate, evidence=[separators]))
+    preview = task_result(add + ["--decision-gate", unicode_gate])
+    assert json.loads("\n".join(preview["messages"][1:])) == preview["task"]
+    first = apply_preview(add + ["--worker", "first", "--claim", "--artifact", "draft", "--hard-gate", "check",
+                                 "--artifact", "draft", "--hard-gate", "check",
+                                 "--downstream-requires-ack", "--decision-gate", json.dumps(gate)], task_file)
+    assert first["artifacts"] == ["draft"] and first["hard_gates_pending"] == ["check"]
+    for flags, reason in ((["--remove-artifact", "absent"], "artifact_not_found"),
+                          (["--clear-hard-gate", "absent"], "hard_gate_not_found"),
+                          (["--status", "active"], "no_effective_change"),
+                          (["--add-artifact", "draft"], "no_effective_change"),
+                          (["--add-hard-gate", "check"], "no_effective_change"),
+                          (["--claim-by", "other"], "claim_worker_mismatch"),
+                          (["--worker", "other"], "claim_worker_mismatch"),
+                          (["--clear-worker"], "claim_worker_mismatch")):
+        reject_change(update + flags, reason)
+    original_task = task_file.read_bytes()
+    task_file.write_text(json.dumps(dict(first, decision_gate={"extra": 1})))
+    for flags in (update + ["--title", "Edit"], fail, receipt + ["partial"]):
+        reject_change(flags, "invalid_decision_gate")
+    assert task_result(update + ["--clear-decision-gate"])["task"]["decision_gate"] is None
+    assert task_result(update + ["--decision-gate", unicode_gate])["task"]["decision_gate"]["evidence"] == [separators]
+    legacy_task = dict(first, title="", artifacts=[""], hard_gates_pending=[""],
+                       decision_gate=dict(gate, evidence=[separators]), claimed_by=None, claimed_at=None)
+    task_file.write_text(json.dumps(legacy_task, ensure_ascii=False, indent=2))
+    diff = task_result(update + ["--status", "waiting"])
+    assert diff["task"]["title"] == "" and diff["task"]["artifacts"] == diff["task"]["hard_gates_pending"] == [""]
+    diff = task_result(update + ["--decision-gate", json.dumps(dict(gate, evidence=[separators + "!"]))])
+    for prefix in "+-":
+        assert any(line.startswith(prefix) and separators in line for line in diff["messages"])
+    reject_change(update + ["--release-claim"], "no_effective_change")
+    for flag in ("--title", "--add-artifact", "--add-hard-gate"):
+        reject_change(update + [flag, ""], "invalid_")
+    repaired = task_result(update + ["--remove-artifact", "", "--clear-hard-gate", "", "--title", "Fixed"])["task"]
+    assert repaired["artifacts"] == repaired["hard_gates_pending"] == [] and repaired["title"] == "Fixed"
+    nested = "[" * 63 + "0" + "]" * 63
+    task_file.write_text(json.dumps(dict(first, extra=json.loads(nested))))
+    assert task_result(update + ["--title", "Boundary"])["ok"]
+    task_file.write_text(json.dumps(dict(first, extra=[json.loads(nested)])))
+    reject_change(fail, "nesting_too_deep")
+    task_file.write_bytes(original_task)
+    assert first["claimed_by"] == "first" and first["claimed_at"] == first["updated_at"] == stamp
+    assert first["decision_gate"] == gate and first["downstream_requires_ack"]
+    reject_change(add, "duplicate_task_id")
+    reject_change(update, "no_mutation")
+    reject_change(update + ["--status", "archived"], "archived_but_claimed")
+    reject_change(update + ["--decision-gate", "{}"], "invalid_decision_gate")
+    reject_change(update + ["--add-artifact", "draft", "--remove-artifact", "draft"], "conflicting")
+    for conflict in (["--worker", "one", "--clear-worker"], ["--claim-by", "one", "--release-claim"],
+                     ["--decision-gate", "{}", "--clear-decision-gate"],
+                     ["--downstream-requires-ack", "--no-downstream-requires-ack"]):
+        reject_change(update + conflict, code=2)
+    reject_change(fail + ["--to-worker", "first"], "same_worker")
+    reject_change(fail + ["--to-worker", " "], "invalid_")
+    alternate = tasks / "alternate.json"
+    task_file.rename(alternate)
+    reject_change(add, "duplicate_task_id")
+    shutil.copyfile(alternate, task_file)
+    for flags in (update + ["--title", "test"], fail, completed):
+        reject_change(flags, "duplicate_task_id")
+    task_file.write_text(json.dumps(dict(first, id="different")))
+    reject_change(add, "duplicate_task_id")
+    task_file.unlink()
+    updated = apply_preview(update + ["--title", "Report", "--worker", "drafting", "--claim-by", "drafting",
+                                      "--remove-artifact", "draft", "--add-artifact", "report",
+                                      "--clear-hard-gate", "check", "--add-hard-gate", "review",
+                                      "--clear-decision-gate", "--status", "waiting"], alternate)
+    assert updated["claimed_by"] == updated["primary_worker"] == "drafting"
+    assert updated["artifacts"] == ["report"] and updated["hard_gates_pending"] == ["review"]
+    assert updated["decision_gate"] is None and updated["title"] == "Report"
+    released = task_result(update + ["--clear-worker", "--release-claim", "--no-downstream-requires-ack"])["task"]
+    assert released["claimed_by"] is released["claimed_at"] is released["primary_worker"] is None
+    assert released["downstream_requires_ack"] is False
+    unclaimed = task_result(fail)["task"]
+    assert unclaimed["claimed_by"] is unclaimed["claimed_at"] is None
+    switched = apply_preview(fail + ["--claim", "--next-action", "Check report"], alternate)
+    assert switched == dict(updated, primary_worker="second", claimed_by="second", claimed_at=stamp,
+                            next_action="Check report")
+    assert not task_file.exists()
+
+    errors = reject_change(completed)
+    assert [line.split()[-1] for line in errors] == [
+        "missing_artifact", "missing_validation", "missing_owner_writeback", "missing_semantic_ack"]
+    reject_change(completed + proof, "missing_semantic_ack")
+    for ack in ("{", "[]", '{"status":"UNKNOWN"}', '{"status":NaN}'):
+        reject_change(completed + proof + ["--downstream-ack", ack])
+    reject_change(completed + proof + ["--no-owner-writeback"], code=2)
+    for flag in ("--artifact", "--validation", "--worker"):
+        reject_change(receipt + ["blocked", flag, " "], "invalid_")
+    for outcome in ("blocked", "partial", "negative_result"):
+        assert task_result(receipt + [outcome])["receipt"]["owner_writeback"] is False
+    unknown_ack = ["--downstream-ack", '{"status":"UNKNOWN"}']
+    assert task_result(receipt + ["partial"] + unknown_ack)["ok"]
+    reject_change(completed + proof + unknown_ack, "missing_semantic_ack")
+    ack_flags = completed + proof + ["--downstream-ack"]
+    reject_change(ack_flags + [json.dumps(dict(status="ADOPTED", detail=json.loads(nested)))], "nesting_too_deep")
+    boundary = dict(status="ADOPTED", detail=json.loads(nested[1:-1]))
+    assert task_result(ack_flags + [json.dumps(boundary)])["receipt"]["downstream_ack"] == boundary
+    for status in ("ADOPTED", "REJECTED", "DEFERRED", "DUPLICATE"):
+        accepted = completed + proof + ["--downstream-ack", json.dumps(dict(status=status))]
+        assert task_result(accepted)["receipt"]["downstream_ack"]["status"] == status
+    assert not receipts.exists()
+    task_snapshot = snapshot(tasks)
+    done = apply_preview(completed + proof + ["--downstream-ack", '{"status":"ADOPTED"}'], receipt_file)
+    assert task_snapshot == snapshot(tasks)
+    schema = json.loads((ROOT / "schemas/receipt.schema.json").read_text())
+    assert set(done) == set(schema["required"]) | {"downstream_ack"}
+    assert done["created_at"] == stamp and done["owner_writeback"] is True
+    reject_change(receipt + ["partial"], "duplicate_receipt_id")
+    renamed = receipts / "renamed.json"
+    receipt_file.rename(renamed)
+    reject_change(receipt + ["partial"], "duplicate_receipt_id")
+    receipt_file.write_text(json.dumps(dict(done, receipt_id="other")))
+    reject_change(receipt + ["partial"], "duplicate_receipt_id")
+    receipt_file.unlink()
+    renamed.rename(receipt_file)
+    # Policy changes check every matching completion regardless of filename.
+    original_task = alternate.read_bytes()
+    alternate.write_text(json.dumps(dict(switched, downstream_requires_ack=False)))
+    enable = update + ["--downstream-requires-ack"]
+    history = receipts / "history.json"
+    historical = dict(done, receipt_id="earlier", downstream_ack=None)
+    history.write_text(json.dumps(dict(historical, task_id="another")))
+    assert task_result(enable)["ok"]
+    history.write_text(json.dumps(dict(historical, outcome="partial")))
+    assert task_result(enable)["ok"]
+    history.write_text(json.dumps(historical))
+    reason = "ack_policy_breaks_existing_receipt"
+    assert reason in task_result(enable, 1)["messages"][0]
+    reject_change(enable, reason)
+    history.unlink()
+    alternate.write_bytes(original_task)
+    task_result(update + ["--release-claim", "--status", "archived", "--clear-hard-gate", "review",
+                          "--now", stamp, "--apply"])
+    for cmd in ("lint", "status", "brief", "review", "audit", "handoff", "portfolio"):
+        options = {"review": ["--fail-on-issues"], "audit": ["--fail-on-warnings"]}.get(cmd, [])
+        assert json.loads(run([cmd, workspace, "--json", *options], 0))["ok"]
+    check(["verify", "--task", alternate, "--receipt", receipt_file], 0,
+          "OPC_VERIFY_PASS", scope="declarations_only")
+
+    for filename in ("organization.json", "roles.json"):
+        path = workspace / filename
+        original = path.read_bytes()
+        path.write_text("[]" if filename == "roles.json" else "{}")
+        reject_change(fail)
+        path.write_bytes(original)
+    for path, flags in ((workspace, fail), (workspace / "organization.json", fail),
+                        (workspace / "roles.json", fail), (tasks, fail), (alternate, fail),
+                        (receipts, receipt + ["partial"]), (receipt_file, receipt + ["partial", "--receipt-id", "new"])):
+        moved = root / "original"
+        path.rename(moved)
+        path.symlink_to(moved)
+        reject_change(flags)
+        path.unlink()
+        moved.rename(path)
+    alias = root / "alias"
+    alias.symlink_to(workspace)
+    reject_change(["failover", alias / ".." / "demo", "demo", "--to-worker", "third"])
+    reject_change(["add", root / "absent", *add[2:]])
+
+    # Simulate a competing creation and a failed replacement after writing the temporary file.
+    from contextlib import ExitStack
+    with ExitStack() as handles:
+        directory = module["open_dir"](handles, None, tasks)
+        original = snapshot(tasks)
+        for operation, previous in (("link", None), ("replace", alternate.stat()), ("fsync", alternate.stat())):
+            failure = FileExistsError() if operation == "link" else OSError()
+            with patch.object(os, operation, side_effect=failure), ExitStack() as rollback:
+                try:
+                    module["write_record"](directory, alternate.name, b"{}", rollback, previous)
+                except OSError as exc:
+                    assert exc is failure
+                else:
+                    raise AssertionError(operation)
+            assert snapshot(tasks).keys() == original.keys()
+            assert snapshot(tasks)[alternate.relative_to(tasks)] == original[alternate.relative_to(tasks)]
+
+    # Observe directory entries at sync time for mkdir, link and replace.
+    with ExitStack() as handles, ExitStack() as rollback:
+        parent = module["open_dir"](handles, None, root)
+        synced = []
+
+        def observe_sync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                synced.append((fd, sorted(os.listdir(fd))))
+
+        with patch.object(os, "fsync", side_effect=observe_sync):
+            directory = module["create_dir"](handles, rollback, parent, "published")
+            target = root / "published" / "record.json"
+            module["write_record"](directory, target.name, b"{}", rollback)
+            module["write_record"](directory, target.name, b"[]", rollback, target.stat())
+        assert synced == [(parent, sorted(os.listdir(root))), (directory, [target.name]), (directory, [target.name])]
+        for number in (errno.EINVAL, errno.EBADF, errno.EPERM):
+            with patch.object(os, "fsync", side_effect=OSError(number, "unsupported")):
+                module["sync_directory"](directory)
+        with patch.object(os, "fsync", side_effect=OSError(errno.EIO, "failed")):
+            try:
+                module["sync_directory"](directory)
+            except module["InputError"] as exc:
+                assert str(exc) == "directory_sync_failed"
+            else:
+                raise AssertionError("directory sync failure ignored")
 
 legacy = subprocess.run([sys.executable, OPC, "unknown"], capture_output=True)
 assert legacy.returncode == 2 and not legacy.stdout
