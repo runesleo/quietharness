@@ -41,6 +41,24 @@ scripts/doctor.py --settings ~/.claude/settings.json --hooks-dir ~/.claude/hooks
 
 只有 `--simulate` 会执行脚本。每个用例使用临时脚本副本、工作目录、HOME、状态目录和合成清单，检查异常输入和正常事件。直接执行的脚本按首行指定的解释器运行，其他 Python 脚本用当前解释器运行。模拟不重放设置中的命令参数。设置文件和读入的完整脚本各限 1 MiB，每次模拟的标准输出和标准错误各限 256 KiB。默认每次超时 5 秒（`--timeout`），超过 1500 毫秒会警告（`--latency-budget-ms`）。临时环境无法限制脚本访问绝对路径，请只模拟可信脚本。
 
+## 只读查看清单和会话状态
+
+```bash
+scripts/inspect_state.py
+scripts/inspect_state.py --session synthetic-demo --format markdown --include-items
+scripts/inspect_state.py --checklist examples/needs-me.example.md --json --strict
+```
+
+在 `labs/session-hooks` 下运行。脚本沿用钩子的环境变量，可用 `--checklist`、`--seen-dir`、`--title-dir` 覆盖路径。它按指纹去重，显示首批条数、剩余条数和各会话已注入模型的条数。注入记录无法证明用户已读。
+
+- **分享前检查输出。** 文本和 Markdown 默认隐藏正文和来源标签，但仍显示路径和会话 ID。加 `--include-items` 后显示转义后的正文和来源标签，各取前 400 个字符。JSON 始终包含条目正文（最多 400 个字符）、完整来源标签和来源统计。
+- **读取限制。** 清单限 256 KiB，拒绝符号链接。每个状态文件限 1 MiB，超限报 `too_large`，文件本身仍可能有效。状态目录和普通状态文件可以是符号链接。悬空链接分别报 `broken_directory_symlink` 和 `broken_symlink`。
+- **扫描范围。** 每个目录按文件名排序检查最先遇到的 1,000 个 `.json` 条目。还有更多时标记 `truncated=true` 并报告 `scan_truncated`。用 `--session ID` 直接查找对应文件。清单游标只保留 ASCII 字母、数字、下划线和连字符，取前 80 个字符，结果为空时用 `unknown`。标题提醒去掉 ID 两端空白，跳过含 `/` 或以点开头的 ID。命令行拒绝空白 ID。
+- **来源标记。** `--source-markers` 优先于 `NEEDS_ME_SOURCE_MARKERS`。两者的空字符串都使用默认值 `来源：|Source:`。脚本去掉整串两端的空白，再按 `|` 分隔并忽略空段。用 `--source-markers '|'` 禁用标记。
+- **状态校验。** `valid` 表示符合检查器要求的格式。标题钩子可以补默认值或转换字符串，检查器则要求 `prompts` 为非负整数、`last_nudge` 为可转成有限浮点数的非负数。允许额外字段，但任何位置的 `NaN` 和正负无穷常量都会导致 JSON 校验失败。
+
+清单缺失或无法读取时，未完成数和覆盖数显示为 `UNKNOWN`（JSON 为 `null`）。`--strict` 遇到未知清单或发现异常（如重复、空白、截断、超出首批上限或状态损坏）返回 2，否则返回 0。缺少状态目录或状态超过 7 天仅作提示，脚本不会创建或清理状态。
+
 ## 安装
 
 ```bash
@@ -146,7 +164,7 @@ cp hooks/*.py ~/.claude/hooks/
 
 ## 已验证
 
-`python3 tests/run.py` 用临时 HOME 喂合成事件，57 个用例全部通过（`SESSION_HOOKS_TESTS_OK 57`，Python 3.9 / 3.13）。三个钩子作者每天在用；这证明的是钩子行为可重复，不代表在你的 Claude Code 版本上一定拿得到同样的事件字段。
+`python3 tests/run.py` 用临时 HOME 喂合成事件，73 个用例全部通过（`SESSION_HOOKS_TESTS_OK 73`）。三个钩子作者每天在用；这证明的是钩子行为可重复，不代表在你的 Claude Code 版本上一定拿得到同样的事件字段。
 
 ## 接下来
 

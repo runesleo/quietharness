@@ -40,6 +40,24 @@ Checklist precedence is `--checklist`, then `env.NEEDS_ME_PATH` in settings, the
 
 Only `--simulate` executes scripts. Each malformed input or realistic event gets a temporary script copy, working directory, HOME, state directory and synthetic checklist. Direct scripts run via their shebang. Other Python scripts use the current interpreter. Simulations omit command arguments from settings. Settings files and full script copies are limited to 1 MiB each. Each simulation allows up to 256 KiB each on stdout and stderr. Each case times out after 5 seconds (`--timeout`) and warns above 1500 ms (`--latency-budget-ms`). **Only simulate trusted scripts.** The temporary environment cannot prevent access to absolute paths.
 
+## Inspect checklist and session state (read-only)
+
+```bash
+scripts/inspect_state.py
+scripts/inspect_state.py --session synthetic-demo --format markdown --include-items
+scripts/inspect_state.py --checklist examples/needs-me.example.md --json --strict
+```
+
+Run from `labs/session-hooks`. The inspector uses the hooks’ environment variables. Override paths with `--checklist`, `--seen-dir` and `--title-dir`. It deduplicates by fingerprint and shows first-pass and overflow counts plus per-session model injection counts. Injection records cannot establish whether a user read an item.
+
+- **Review before sharing.** Text and Markdown hide descriptions and source labels by default but still show paths and session IDs. `--include-items` displays escaped descriptions and labels, taking up to 400 characters from each. JSON always includes descriptions (up to 400 characters), full source labels and source counts.
+- **Read limits.** Checklists have a 256 KiB limit and cannot be symlinks. Each state file has a 1 MiB inspection limit. A file flagged `too_large` may still be valid. The inspector follows links to state directories and regular state files. Dangling links produce `broken_directory_symlink` and `broken_symlink`, respectively.
+- **Scan scope.** The inspector sorts the first 1,000 `.json` entries encountered per directory by filename. More entries set `truncated=true` and trigger `scan_truncated`. Use `--session ID` to look up files directly. Cursor IDs retain only ASCII letters, digits, underscores and hyphens, up to 80 characters, falling back to `unknown` if empty. Title IDs lose surrounding whitespace and are skipped if they contain `/` or start with a dot. The CLI rejects blank IDs.
+- **Source markers.** `--source-markers` overrides `NEEDS_ME_SOURCE_MARKERS`. An empty string in either setting selects the default `来源：|Source:`. The inspector trims the whole string, splits on `|` and ignores empty segments. Use `--source-markers '|'` to disable markers.
+- **State validation.** `valid` measures schema compliance. The title hook can supply defaults or convert strings. The inspector requires a nonnegative integer `prompts` and a nonnegative number `last_nudge` representable as a finite float. Extra fields are allowed, but `NaN`, `Infinity` and `-Infinity` are rejected anywhere in state JSON.
+
+Missing or unreadable checklists give `UNKNOWN` open and coverage counts (`null` in JSON). `--strict` exits 2 for an unknown checklist or any finding, including duplicate, empty, truncated or overflowing items and invalid state. Otherwise it exits 0. Missing state directories and files older than seven days are informational. The inspector never creates or cleans up state.
+
 ## Install
 
 ```bash
@@ -145,7 +163,7 @@ Not a task system, a reminder service or an archiving tool. Each hook does one t
 
 ## Verified
 
-`python3 tests/run.py` feeds synthetic events with a throwaway HOME; all 57 cases pass (`SESSION_HOOKS_TESTS_OK 57`, Python 3.9 / 3.13). The author runs all three hooks daily. This shows the hook behaviour is repeatable, not that your Claude Code version sends the same event fields.
+`python3 tests/run.py` feeds synthetic events with a throwaway HOME; all 73 cases pass (`SESSION_HOOKS_TESTS_OK 73`). The author runs all three hooks daily. This shows the hook behaviour is repeatable, not that your Claude Code version sends the same event fields.
 
 ## Roadmap
 
