@@ -79,6 +79,22 @@ python3 tests/run.py
 
 以上 fixture 路径都相对于 `labs/opc-company`。如果 Agent 从仓库根目录执行，应先 `cd labs/opc-company`，或自行补齐路径前缀。
 
+## 初始化公司工作区
+
+在 `labs/opc-company` 下运行。以下公司、任务和时间均为合成示例。第一条命令只预览，不创建任何文件或目录。确认后加 `--apply` 写入，再检查治理规则。
+
+```bash
+python3 scripts/opc.py init demo-company --now 2026-01-02T03:04:05Z
+python3 scripts/opc.py init demo-company --now 2026-01-02T03:04:05Z --apply
+python3 scripts/opc.py audit demo-company --fail-on-warnings
+```
+
+`init` 需要支持通过文件描述符安全操作路径、拒绝跟随符号链接的 POSIX 文件系统。目标可以不存在或是空目录。路径中不能有符号链接。工作区根目录不能命名为 `tasks`，因为 `lint` 会把其中的所有 JSON 当作任务。新目录权限为 `0700`，JSON 文件为 `0600`，已有空目录保留原权限。
+
+- `organization.json` 默认使用目录名生成组织 ID，可用 `--org-id` 指定。`roles.json` 默认包含 `ops,product,research,content`。用 `--roles ops,design` 自定义角色。角色 ID 须唯一，长度为 1–64 个字符，匹配 `[a-z0-9][a-z0-9_-]*`。
+- 默认首个角色负责 `tasks/first-milestone.json`，执行者为 `worker-a`。可用 `--starter-task-id`、`--starter-task-title`、`--starter-task-owner` 和 `--worker` 调整。负责人须在角色列表中。`--now 2026-01-02T03:04:05Z` 可固定更新时间，默认取当前 UTC 时间。加 `--no-starter-task` 可让 `tasks/` 和 `receipts/` 都为空。该选项不能与 `--worker`、`--starter-task-id`、`--starter-task-title`、`--starter-task-owner` 或 `--now` 同用。
+- 默认输出 Markdown。`--format text` 输出纯文本，`init --json` 和 `--json init` 均输出单行 JSON，含文件清单和自检结果。所有初始化错误均返回 `1`，消息以 `OPC_INIT_ERROR` 开头。
+
 ## 每日公司简报
 
 `brief` 默认生成 Markdown，列出待关注事项、Owner 和 Worker 的工作量以及各任务的下一步。以下任务和时间均为合成示例。
@@ -174,7 +190,7 @@ python3 scripts/opc.py --json audit examples/synthetic-company --now 2026-01-02T
 
 所有子命令都支持 `--json`，可放在子命令名之后或参数末尾，例如 `python3 scripts/opc.py status examples/synthetic-company --json`。stdout 只输出一个 JSON 对象，包含 `command`、`ok`、`exit_code` 和按行保存原 stdout 的 `messages`，stderr 为空。成功时，`status` 另附 `status` 对象，`verify` 另附 `scope`（默认 `declarations_only`）。
 
-`--` 之后的 `--json` 作为位置参数处理。启用 `--json` 时，缺少必填参数或使用未知选项会返回 `2`，JSON 中的 `error` 为 `usage_error`。`--help` 仍显示帮助文本。纯文本会转义输出编码无法表示的字符。
+`--` 之后的 `--json` 作为位置参数处理。除 `init` 外，启用 `--json` 时，缺少必填参数或使用未知选项会返回 `2`，JSON 中的 `error` 为 `usage_error`。`--help` 仍显示帮助文本。纯文本会转义输出编码无法表示的字符。
 
 输入错误返回 `1`。单个 JSON 文件上限为 16 MiB，严格验收时产物按块计算摘要。常见原因有 `not_found`、`not_a_file`、`unreadable_json:<异常类名>` 和 `not_an_object`。
 

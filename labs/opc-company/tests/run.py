@@ -1334,4 +1334,185 @@ with tempfile.TemporaryDirectory(prefix="opc-handoff-") as tmp:
         assert "redacted" in masked and "path" in masked
     assert json.loads(masked)["handoff"]["redaction_count"] >= len(secrets) + len(assignments) + 5
 
+def init_result(args, code=0):
+    proc = subprocess.run([sys.executable, OPC, *args], capture_output=True)
+    assert proc.returncode == code and not proc.stderr and len(proc.stdout.splitlines()) == 1, proc
+    result = json.loads(proc.stdout)
+    assert result["command"] == "init" and result["exit_code"] == code and result["ok"] == (code == 0)
+    assert result["messages"]
+    if code:
+        assert all(line.startswith("OPC_INIT_ERROR ") for line in result["messages"])
+    else:
+        assert result["init"]["self_check"] is True
+        return result["init"]
+
+
+# All example companies, tasks and timestamps here are synthetic.
+with tempfile.TemporaryDirectory() as temp:
+    root = Path(temp).resolve()
+    target = root / "nested" / "Sample Co"
+    stamp = "2026-01-02T03:04:05Z"
+    for readme in ("README.md", "README.en.md"):
+        prefix = "python3 scripts/opc.py init demo-company"
+        examples = [line for line in (ROOT / readme).read_text().splitlines() if line.startswith(prefix)]
+        assert examples == [f"{prefix} --now {stamp}{suffix}" for suffix in ("", " --apply")]
+
+    for fmt in ("markdown", "text"):
+        spaced = root / "demo  co"
+        output = run(["init", spaced, "--format", fmt], 0)
+        assert next(line for line in output.splitlines() if line.startswith("target: ")).endswith("/demo  co")
+        escaped = run(["init", root / "demo\nco", "--format", fmt], 0)
+        assert (r"demo\\nco" if fmt == "markdown" else r"demo\nco") in escaped
+
+    flags = ["init", target, "--now", stamp]
+    preview = init_result(["--json", *flags])
+    assert preview["mode"] == "dry-run" and not preview["applied"]
+    assert preview["organization_id"] == "sample-co" and preview["target"] == str(target)
+    assert preview["roles"] == ["ops", "product", "research", "content"]
+    assert preview["starter_task_id"] == "first-milestone"
+    assert preview["directories"] == ["tasks/", "receipts/"]
+    assert preview == init_result(flags + ["--json"])
+    assert run(flags, 0).startswith("# OPC init\nmode: dry-run")
+    plain = run(flags + ["--format", "text"], 0)
+    assert plain.startswith("OPC init\n") and "--apply" in plain and "tasks/first-milestone.json" in plain
+    assert not list(root.iterdir())
+    result = init_result(flags + ["--apply", "--json"])
+    assert result == dict(preview, mode="apply", applied=True)
+    assert {f["path"] for f in result["files"]} == {"organization.json", "roles.json", "tasks/first-milestone.json"}
+    for folder in (target.parent, target, target / "tasks", target / "receipts"):
+        assert folder.stat().st_mode & 0o777 == 0o700
+    for item in result["files"]:
+        info = (target / item["path"]).stat()
+        assert info.st_mode & 0o777 == 0o600 and info.st_size == item["bytes"]
+    assert not list((target / "receipts").iterdir())
+    task = json.loads((target / "tasks/first-milestone.json").read_text())
+    assert task == dict(schema_version=1, id="first-milestone", title="First company milestone",
+                        status="active", owner="ops", primary_worker="worker-a", claimed_by=None,
+                        claimed_at=None, next_action=task["next_action"], updated_at=stamp, artifacts=[],
+                        decision_gate=None, hard_gates_pending=[], downstream_requires_ack=False)
+    assert task["next_action"].strip()
+
+    custom = root / "custom"
+    custom.mkdir()
+    custom.chmod(0o750)
+    options = ["init", custom, "--org-id", "demo", "--roles", "qa_team,design-lead", "--worker", "worker-b",
+               "--starter-task-id", "pilot", "--starter-task-title", "Synthetic pilot", "--starter-task-owner",
+               "design-lead"]
+    run(options, 0)
+    assert not list(custom.iterdir())
+    applied = run(options + ["--apply"], 0)
+    assert "mode: apply" in applied
+    assert "- tasks/pilot.json\n\nNext commands:\n```bash\npython3 " in applied
+    assert applied.endswith("\n```\n")
+    plain = run(["init", root / "plain", "--apply", "--format", "text"], 0)
+    assert "```" not in plain and "Next commands:\n    python3 " in plain
+    assert all("opc.py " + cmd in applied for cmd in ("lint", "status", "audit", "brief"))
+    assert custom.stat().st_mode & 0o777 == 0o750
+    assert json.loads((custom / "organization.json").read_text()) == dict(
+        schema_version=1, organization_id="demo", roles=["qa_team", "design-lead"])
+    roles = json.loads((custom / "roles.json").read_text())
+    assert [role["owner"] for role in roles] == ["qa_team-owner", "design-lead-owner"]
+    assert roles[1]["name"] == "Design Lead"
+    task = json.loads((custom / "tasks/pilot.json").read_text())
+    assert (task["id"], task["title"], task["owner"], task["primary_worker"]) == (
+        "pilot", "Synthetic pilot", "design-lead", "worker-b")
+    assert len(task["updated_at"]) == 20 and task["updated_at"].endswith("Z")
+
+    empty = root / "empty"
+    for option, value in (("--worker", "worker-a"), ("--starter-task-id", "first-milestone"),
+                          ("--starter-task-title", "First company milestone"), ("--starter-task-owner", "ops"),
+                          ("--now", stamp)):
+        check(["init", empty, "--no-starter-task", option, value, "--apply"], 1,
+              "OPC_INIT_ERROR starter_task_option_conflict")
+        assert not empty.exists()
+    result = init_result(["--json", "init", empty, "--no-starter-task", "--apply"])
+    assert result["starter_task_id"] is None and len(result["files"]) == 2
+    for folder in ("tasks", "receipts"):
+        assert not list((empty / folder).iterdir())
+    for workspace in (target, custom, empty):
+        for cmd in ("lint", "status", "brief", "review", "audit", "handoff", "portfolio"):
+            run([cmd, workspace] + (["--fail-on-warnings"] if cmd == "audit" else []), 0)
+
+    occupied = root / "occupied"
+    occupied.mkdir()
+    marker = occupied / ".keep"
+    marker.write_text("unchanged")
+    real = root / "real"
+    real.mkdir()
+    link = root / "link"
+    link.symlink_to(real)
+    broken = root / "broken"
+    broken.symlink_to(root / "missing")
+    for dest in (occupied, marker, marker / "child", target, link, link / "child",
+                 link / ".." / "unused", broken, root / "tasks"):
+        init_result(["init", dest, "--json"], 1)
+        init_result(["--json", "init", dest, "--apply"], 1)
+    assert list(occupied.iterdir()) == [marker] and marker.read_text() == "unchanged"
+    assert not list(real.iterdir()) and not (root / "missing").exists()
+    assert not (root / "unused").exists()
+    sibling = real / ".." / "sibling"
+    assert init_result(["init", sibling, "--json"])["organization_id"] == "sibling"
+    assert not sibling.exists()
+    bad = root / "bad"
+    for option, value in (("--org-id", ""), ("--org-id", "bad id"), ("--org-id", "bad/path"),
+                          ("--roles", ""), ("--roles", "ops,ops"), ("--roles", "a,,b"),
+                          ("--roles", "ops,QA"), ("--roles", "a" * 65), ("--worker", " "),
+                          ("--starter-task-id", "../escape"), ("--starter-task-id", "x\\y"),
+                          ("--starter-task-owner", "unknown"), ("--now", "2026-02-30T00:00Z"),
+                          ("--now", "2026-01-01T00:00:00.1234567Z"), ("--format", "html")):
+        init_result(["init", bad, "--json", "--apply", option, value], 1)
+    init_result(["--json", "init"], 1)
+    assert run(["init", bad, "--app"], 1).startswith("OPC_INIT_ERROR ")
+    assert not bad.exists()
+    module = runpy.run_path(str(OPC))
+    for capability in ("O_DIRECTORY", "O_NOFOLLOW", "fchmod", "supports_dir_fd", "supports_fd"):
+        with patch.object(os, capability, set() if capability.startswith("supports") else None):
+            try:
+                module["require_init_platform"]()
+            except module["InputError"] as exc:
+                assert str(exc) == "unsupported_platform"
+            else:
+                raise AssertionError(capability)
+    script = "import os, runpy, sys; del os.O_NOFOLLOW; sys.argv.pop(0); runpy.run_path(sys.argv[0], run_name='__main__')"
+    unsupported = subprocess.run([sys.executable, "-c", script, OPC, "init", bad, "--apply"], capture_output=True)
+    assert unsupported.returncode == 1 and not unsupported.stderr and not bad.exists()
+    assert unsupported.stdout == b"OPC_INIT_ERROR unsupported_platform\n"
+
+    for dest in (real, bad / "child"):
+        original_link = os.link
+
+        def fail_second_link(src, dst, **kwargs):
+            if dst == "organization.json":
+                raise OSError("synthetic failure")
+            return original_link(src, dst, **kwargs)
+
+        with patch.object(os, "link", side_effect=fail_second_link):
+            try:
+                module["init_workspace"](dest, {"roles.json": b"[]", "organization.json": b"{}"}, True)
+            except OSError as exc:
+                assert str(exc) == "synthetic failure"
+            else:
+                raise AssertionError("expected rollback")
+        assert not list(real.iterdir()) and not bad.exists()
+
+    def concurrent_link(src, dst, **kwargs):
+        (real / dst).write_text("keep")
+        return original_link(src, dst, **kwargs)
+
+    with patch.object(os, "link", side_effect=concurrent_link):
+        try:
+            module["init_workspace"](real, {"roles.json": b"[]"}, True)
+        except FileExistsError:
+            pass
+        else:
+            raise AssertionError("concurrent file replaced")
+    assert list(real.iterdir()) == [real / "roles.json"]
+    assert (real / "roles.json").read_text() == "keep"
+
+legacy = subprocess.run([sys.executable, OPC, "unknown"], capture_output=True)
+assert legacy.returncode == 2 and not legacy.stdout
+usage = b" ".join(legacy.stderr.split())
+assert b"usage: opc [-h]" in usage
+assert b"{lint,status,verify,failover,continuation,brief,review,portfolio} ..." in usage
+
 print("OPC_TEST_OK")
