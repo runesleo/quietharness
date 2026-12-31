@@ -6,6 +6,7 @@
 
 ### Added
 
+- `labs/session-hooks/scripts/closeout.py` 新增只读会话收尾自检，按分句检查中英文悬空事项，排除否定落点和行内代码中的标记，支持自定义短语、常见令牌遮盖和单对象 JSON 输出。
 - `labs/chat-export/` 新增只读命令 `stats.py`，按来源和时段统计归档会话、消息和字词数，支持纯文本、Markdown、JSON 和 CSV，不输出消息正文。跳过文件头损坏的会话，脱敏后同名的来源仍分开统计。`--out` 依赖 POSIX 硬链接，在输入目录和直接输入文件的父目录树之外新建私有报告，不覆盖已有文件。
 - `labs/opc-company/` 新增只读命令 `handoff`，按公司或 Owner 生成脱敏交接包，列出待决策事项、近期回执和下一步行动，支持原子写入公司目录外的文件。
 - `labs/opc-company/` 新增只读命令 `portfolio`，沿用 `brief` 的待关注规则，汇总多家公司排名、跨公司阻塞项和 Worker、Owner 工作量。按实际目录去重。

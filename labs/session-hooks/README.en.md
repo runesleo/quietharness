@@ -40,6 +40,29 @@ Checklist precedence is `--checklist`, then `env.NEEDS_ME_PATH` in settings, the
 
 Only `--simulate` executes scripts. Each malformed input or realistic event gets a temporary script copy, working directory, HOME, state directory and synthetic checklist. Direct scripts run via their shebang. Other Python scripts use the current interpreter. Simulations omit command arguments from settings. Settings files and full script copies are limited to 1 MiB each. Each simulation allows up to 256 KiB each on stdout and stderr. Each case times out after 5 seconds (`--timeout`) and warns above 1500 ms (`--latency-budget-ms`). **Only simulate trusted scripts.** The temporary environment cannot prevent access to absolute paths.
 
+## Session closeout self-check (Python 3.9+)
+
+- **Who uses it?** Leo and anyone using Claude Code, Codex or Cursor can run [closeout step 6](../../docs/SESSION-CLOSEOUT.en.md) on the final reply before handing a long session to another session or AI.
+- **What goes wrong?** Skipping step 2 raises no error. Items marked “待确认”, “回头再说” or “剩余” can disappear before the next session.
+- **What is the baseline?** Manual rereading misses items. A grep for those three phrases also flags quoted examples, code, negations and items with a destination.
+- **How can I verify it?** `python3 tests/run.py` runs the CLI on synthetic positive and negative cases, checks classifications and exit codes, and compares file hashes and directory contents before and after scanning.
+
+Run these synthetic examples from `labs/session-hooks`. The command runs offline, reads only and leaves hooks and task cards untouched.
+
+```bash
+python3 scripts/closeout.py --lang en --text 'Synthetic example: 3 remaining'  # exits 1
+printf '%s\n' 'Synthetic example: remaining items tracked in inbox' | python3 scripts/closeout.py - --json
+python3 scripts/closeout.py --phrase revisit --phrase postpone --text 'Synthetic example: revisit layout'
+```
+
+Pass multiple regular files (symlinks allowed), one `-` for stdin or repeated `--text` values. With no input arguments the CLI reads non-interactive stdin. Each input must be UTF-8 and at most 4 MiB. `--lang zh|en` overrides `SESSION_HOOKS_LANG` (default Chinese). `--json` emits one object with version, input names, active phrases, findings and counts. Excerpts show up to 120 characters. The CLI tries to mask common tokens (including quoted Bearer values) and private key markers in excerpts, input names, matched phrases and the active list. Plain text escapes control and Unicode format characters. Review before sharing.
+
+- Repeat `--phrase` to add literal phrases. The longest match at a given start wins. English matching ignores case and allows adjacent Chinese characters. Defaults include “we'll revisit”, “check later” and “deal with … later”. Use `--phrase later` for standalone “later”. Counts like “剩余 3 条” qualify. The scanner skips simple openings like “They completed the remaining …”, but other historical uses of “remaining” may still trigger a warning.
+- Backtick and tilde fences and single-line inline code count as `ignored_code`. Explicit blockquotes count as `ignored_quote` unless you pass `--include-quotes`. The scanner handles common list prefixes and nested quotes. Fences end with their container. Four spaces of top-level indentation prevent a fence from opening. Markdown support is partial. Unmarked continuations and indented code may be scanned as prose.
+- Direct negations such as “没有任何剩余” and expressions like “No tasks remaining” count as `negated`. “没有完成剩余工作” still triggers a warning.
+- Newlines and `。！？；.!?;` separate clauses. A clause with a marker such as 已记录, 不做了 or “tracked in” counts as `landed`. Bare markers such as 任务卡 in “待确认 任务卡”, inbox and next_action also qualify. Inline code cannot supply a destination. Denials such as “尚未写入任务卡” or “not in inbox” invalidate landing evidence for that clause. The CLI cannot verify a record. Separate unrelated items into different clauses to avoid sharing a marker.
+- Other matches count as `dangling`. Return to step 2 to give them a destination. Exit status is 0 for no dangling items and 1 for any dangling item. `--strict` preserves this default. Usage, input and delivery errors return 2. Nonblocking input must be readable through EOF. If nonblocking output stalls for a second, discard the incomplete report. A broken pipe preserves the scan status.
+
 ## Inspect checklist and session state (read-only)
 
 ```bash
