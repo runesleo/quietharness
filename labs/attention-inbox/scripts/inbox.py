@@ -165,25 +165,33 @@ def reject_constant(value):
     raise ValueError(value)
 
 
-def is_duplicate(event, seen):
+def is_duplicate(event, seen, typed=False):
     revision = event["source_revision"]
     if isinstance(revision, Decimal):
         revision = int(revision)
-    identity = (event["dedupe_key"], str(revision))
+    identity = ((event["dedupe_key"], type(revision), revision) if typed
+                else (event["dedupe_key"], str(revision)))
     duplicate = identity in seen
     seen.add(identity)
     return duplicate
 
 
-def process_event(raw, check=False, seen=None, include_event=False):
+def process_event(raw, check=False, seen=None, include_event=False, decision_mode=False):
     try:
-        event = json.loads(raw, parse_float=Decimal, parse_constant=reject_constant)
+        event = json.loads(raw, parse_float=Decimal, parse_constant=reject_constant,
+                           object_pairs_hook=policy_object if decision_mode else None)
         # Escaped lone surrogates cannot be emitted as UTF-8.
         if "\\u" in raw:
             json.dumps(event, ensure_ascii=False, default=str).encode("utf-8")
+    except json.JSONDecodeError as exc:
+        if decision_mode and exc.pos == len(raw) and raw.lstrip(" \t\r\n").startswith("{"):
+            return {"status": INVALID, "errors": ["json"], "incomplete": True}
+        return {"status": INVALID, "errors": ["json"]}
     except (ValueError, InvalidOperation, RecursionError, MemoryError):
         return {"status": INVALID, "errors": ["json"]}
     errors = validate_event(event)
+    if decision_mode and not errors:
+        errors = decision_event_errors(event)
     if errors:
         return {"status": INVALID, "errors": errors}
     if check:
@@ -732,17 +740,20 @@ def route_item(item, mutes, rules, quiet):
     return "interrupt"
 
 
-def triage_priority(item):
+def event_priority(item):
     instant = utc_time(item["occurred_at"])
-    return (item["outcome"] != "ACTION_REQUIRED", -SEVERITIES.index(item["severity"]),
-            instant is None, instant, item["dedupe_key"], item["event_id"])
+    return (-SEVERITIES.index(item["severity"]), instant is None, instant, item["dedupe_key"])
+
+
+def triage_priority(item):
+    return (item["outcome"] != "ACTION_REQUIRED", *event_priority(item), item["event_id"])
 
 
 STDIN_PATHS = ("-", "/dev/stdin")
 STATS_LINE_LIMIT = 1024 * 1024
 
 
-def triage_results(path, line_limit=None):
+def input_lines(path, line_limit=None, *, strict=False, single_object=False):
     number = 0
     try:
         if path in STDIN_PATHS:
@@ -760,6 +771,9 @@ def triage_results(path, line_limit=None):
                 number += 1
                 ending = 2 if raw.endswith(b"\r\n") else int(raw.endswith(b"\n"))
                 if line_limit is not None and len(raw) - ending > line_limit:
+                    if single_object:  # decide stops at the first input error.
+                        yield {"line": number, "errors": ["line_too_long"]}
+                        return
                     while raw and not raw.endswith(b"\n"):
                         raw = stream.readline(size)
                     yield {"line": number, "errors": ["line_too_long"]}
@@ -769,13 +783,53 @@ def triage_results(path, line_limit=None):
                 except UnicodeDecodeError:
                     yield {"line": number, "errors": ["utf8"]}
                     continue
-                if line.strip():
-                    yield {"line": number, **process_event(line, include_event=True)}
+                if single_object or line.strip(" \t\r\n" if strict else None):
+                    yield {"line": number, "raw": line}
     except OSError:
         yield {"line": number + 1, "errors": ["read"]}
 
 
-def read_triage_inputs(paths, report, include=None, on_suppressed=None, line_limit=None):
+DECISION_EVENT_LIMIT = 1024 * 1024
+
+
+def triage_results(path, line_limit=None, single_object=False, decision_mode=False):
+    lines = input_lines(path, DECISION_EVENT_LIMIT if decision_mode else line_limit,
+                        strict=decision_mode, single_object=single_object)
+    first = True
+    for row in lines:
+        if "errors" in row:
+            yield row
+            continue
+        raw = row["raw"]
+        if single_object and not raw.strip(" \t\r\n"):
+            continue
+        result = process_event(raw, include_event=True, decision_mode=decision_mode)
+        if single_object and first and result.get("incomplete"):
+            # Only a syntax error at EOF can be repaired by appending lines.
+            payload = bytearray(raw, "utf-8")
+            # Recheck growing prefixes geometrically to avoid quadratic parsing.
+            check_at = len(payload) + 1
+            for rest in lines:
+                if "errors" in rest:
+                    yield rest
+                    return
+                payload.extend(rest["raw"].encode("utf-8"))
+                if len(payload) > DECISION_EVENT_LIMIT:
+                    yield {"line": row["line"], "errors": ["object_too_long"]}
+                    return
+                if len(payload) >= check_at:
+                    result = process_event(payload.decode("utf-8"), include_event=True, decision_mode=True)
+                    if "errors" in result and not result.get("incomplete"):
+                        yield {"line": row["line"], **result}
+                        return
+                    check_at = len(payload) * 2
+            result = process_event(payload.decode("utf-8"), include_event=True, decision_mode=True)
+        yield {"line": row["line"], **result}
+        first = False
+
+
+def read_triage_inputs(paths, report, include=None, on_suppressed=None, line_limit=None,
+                       single_object=False, decision_mode=False):
     suppress = on_suppressed or report["suppressed"].append
     seen = set()
     active = {}
@@ -783,7 +837,7 @@ def read_triage_inputs(paths, report, include=None, on_suppressed=None, line_lim
         path = os.fsencode(raw_path).decode("utf-8", errors="backslashreplace")
         stats = dict(input=path, raw_events=0, valid_events=0, duplicates=0, invalid=0)
         report["by_input"].append(stats)
-        for result in triage_results(raw_path, line_limit):
+        for result in triage_results(raw_path, line_limit, single_object, decision_mode):
             stats["raw_events"] += 1
             if "errors" in result:
                 report["status"] = "invalid"
@@ -795,12 +849,14 @@ def read_triage_inputs(paths, report, include=None, on_suppressed=None, line_lim
                     report["invalid"].append(issue)
                 if result["errors"] in (["utf8"], ["read"]):
                     report["errors"].append(issue)
+                if single_object:
+                    return {}
                 continue
             stats["valid_events"] += 1
             event = result["event"]
             if include is not None and not include(event):
                 continue
-            if is_duplicate(event, seen):
+            if is_duplicate(event, seen, typed=decision_mode):
                 result.update(event_result(event, duplicate=True))
             source = event["source"]
             if source not in report["by_source"]:
@@ -1353,6 +1409,340 @@ def adapt(args):
     return 1
 
 
+DECISION_FIELDS = ("event_id", "task_ref", "dedupe_key", "gate_id", "source_revision")
+DECISION_REQUIRED = set(DECISION_FIELDS) | {"schema_version", "decision_id", "action", "decided_at"}
+DECISION_OPTIONAL = {"actor", "note", "source", "owner", "channel"}
+
+
+MAX_REVISION = 9007199254740991
+SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
+def decision_text(value):
+    return policy_text(value) and not SURROGATE.search(value)
+
+
+def decision_revision(value):
+    return (type(value) is int and abs(value) <= MAX_REVISION) or decision_text(value)
+
+
+def decision_event_errors(event):
+    revision = event["source_revision"]
+    errors = [] if decision_revision(revision) else ["source_revision"]
+    if not concrete_decision(event):
+        return errors
+    gate = event["decision"]
+    errors.extend(key for key in ("event_id", "task_ref", "dedupe_key") if not decision_text(event[key]))
+    if not decision_text(gate["gate_id"]):
+        errors.append("decision.gate_id")
+    if not all(map(decision_text, gate["allowed_actions"])):
+        errors.append("decision.allowed_actions")
+    return errors
+
+
+def validate_attention_decision(record):
+    if not isinstance(record, dict):
+        return ["object"]
+    errors = []
+    missing = DECISION_REQUIRED - record.keys()
+    if missing:
+        errors.append("missing=" + ",".join(sorted(missing)))
+    if record.keys() - DECISION_REQUIRED - DECISION_OPTIONAL:
+        errors.append("unknown")
+    version = record.get("schema_version")
+    if isinstance(version, bool) or version != 1:
+        errors.append("schema_version")
+    for key in sorted(record.keys() - {"schema_version"}):
+        value = record[key]
+        if key == "source_revision":
+            if not decision_revision(value):
+                errors.append(key)
+            continue
+        if not decision_text(value) or (key == "decided_at" and utc_time(value) is None):
+            errors.append(key)
+    return errors
+
+
+def parse_decision(raw):
+    try:
+        record = json.loads(raw, parse_constant=reject_constant, object_pairs_hook=policy_object,
+                            parse_float=Decimal)
+        if r"\u" in raw:
+            json.dumps(record, ensure_ascii=False, default=str).encode("utf-8")
+    except (ValueError, InvalidOperation, RecursionError, MemoryError):
+        return {"errors": ["json"]}
+    errors = validate_attention_decision(record)
+    return {"errors": errors} if errors else {"decision": record}
+
+
+def make_decision(args, active):
+    selectors = {key: getattr(args, key) for key in ("event_id", "dedupe_key", "task_ref", "gate_id")
+                 if getattr(args, key) is not None}
+    matches = [item for item in active.values() if item["outcome"] == "ACTION_REQUIRED"
+               and all(item[key] == value for key, value in selectors.items())]
+    if not matches:
+        raise ValueError("no active ACTION_REQUIRED event matches the selectors and gate")
+    if len(matches) > 1:
+        raise ValueError("ambiguous target; specify a unique event or gate")
+    event = matches[0]
+    record = {key: event[key] for key in DECISION_FIELDS}
+    if args.expected_revision is not None and args.expected_revision != str(record["source_revision"]):
+        raise ValueError("revision_mismatch")
+    allowed = event["decision"].get("allowed_actions")
+    if allowed and args.action not in allowed:
+        raise ValueError("disallowed_action; allowed actions: " + decision_display(allowed))
+    stamp = args.decided_at
+    if stamp is None:
+        stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    record.update(schema_version=1, action=args.action, decided_at=stamp)
+    for key in ("source", "owner"):
+        if decision_text(event[key]):
+            record[key] = event[key]
+    for key in ("actor", "note", "channel"):
+        if getattr(args, key) is not None:
+            record[key] = getattr(args, key)
+    identity = json.dumps(record, sort_keys=True, separators=(",", ":"))
+    record["decision_id"] = args.decision_id if args.decision_id is not None else "dec-" + fingerprint(identity)
+    errors = validate_attention_decision(record)
+    if errors:
+        raise ValueError("invalid fields: " + ", ".join(errors))
+    return record
+
+
+def decision_display(value):
+    encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    if not encoded.isprintable():
+        return json.dumps(value, separators=(",", ":"))
+    return encoded
+
+
+def decide(args):
+    report = input_report()
+    active = read_triage_inputs(args.inputs, report, single_object=True, decision_mode=True,
+                               on_suppressed=lambda item: None)
+    try:
+        if report["status"] == "invalid":
+            issue = (report["invalid"] or report["errors"])[0]
+            raise ValueError(f"{decision_display(issue['input'])} line={issue['line']} " + ",".join(issue["errors"]))
+        record = make_decision(args, active)
+        encoded = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+        encoded.encode("utf-8")  # Reject undecodable command-line bytes in any output mode.
+    except ValueError as exc:
+        message = single_line(str(exc))
+        if args.format == "json":
+            print(json.dumps(dict(status="invalid", errors=[message]), ensure_ascii=False))
+        else:
+            print("ATTENTION_DECISION_INVALID " + message,
+                  file=sys.stderr if args.format == "jsonl" else sys.stdout)
+        return 1
+    if args.format == "text":
+        fields = {key: decision_display(value) for key, value in record.items()}
+        print(single_line("DECISION_RECORDED id={decision_id} task={task_ref} gate={gate_id} "
+                          "action={action} rev={source_revision}".format(**fields)))
+    else:
+        print(encoded)
+    return 0
+
+
+def decision_issue(record, event):
+    if event is None:
+        return "orphaned_decisions", "unknown_dedupe_key"
+    if event["outcome"] != "ACTION_REQUIRED":
+        return "orphaned_decisions", "not_action_required"
+    if record["task_ref"] != event["task_ref"]:
+        return "rejected_decisions", "task_ref_mismatch"
+    if record["gate_id"] != event["gate_id"]:
+        return "rejected_decisions", "gate_mismatch"
+    rev, current = record["source_revision"], event["source_revision"]
+    if type(rev) is not type(current) or rev != current:
+        return "stale_decisions", "revision_mismatch"
+    if record["event_id"] != event["event_id"]:
+        return "stale_decisions", "event_id_mismatch"
+    allowed = event["decision"].get("allowed_actions")
+    if allowed and record["action"] not in allowed:
+        return "rejected_decisions", "disallowed_action"
+    return None
+
+
+def read_decisions(paths, report):
+    # Validated flat records compare independently of JSON field order.
+    seen = {}
+    repeats = Counter()
+    for raw_path in paths:
+        path = os.fsencode(raw_path).decode("utf-8", errors="backslashreplace")
+        for row in input_lines(raw_path, strict=True):
+            result = row if "errors" in row else parse_decision(row["raw"])
+            if "errors" not in result:
+                record = result["decision"]
+                identity = record["decision_id"]
+                if identity not in seen:
+                    seen[identity] = record
+                    continue
+                if seen[identity] == record:
+                    repeats[identity] += 1
+                    continue
+                result = {"errors": ["decision_id_reuse"]}
+            report["status"] = "invalid"
+            errors = result["errors"]
+            issue = dict(input=path, line=row["line"], errors=errors)
+            if errors != ["read"]:
+                report["invalid_decisions"].append(issue)
+            if errors in (["read"], ["utf8"]):
+                report["errors"].append(issue)
+    report["duplicate_count"] = sum(repeats.values())
+    return seen, repeats
+
+
+RECONCILE_GROUPS = ("pending", "resolved", "conflicted", "risk_alerts", "stale_decisions",
+                    "rejected_decisions", "orphaned_decisions", "invalid_events", "invalid_decisions", "errors")
+
+
+def collect_reconciliation(args):
+    inputs = input_report()
+    snapshot = {}
+    suppressed_count = 0
+
+    def suppressed(item):
+        nonlocal suppressed_count
+        suppressed_count += 1
+        # Keep the latest quiet key for orphan reasons, without retaining delivery history.
+        if item["reason"] not in ("duplicate", "superseded"):
+            snapshot[item["dedupe_key"]] = item
+
+    active = read_triage_inputs(args.inputs, inputs, on_suppressed=suppressed, decision_mode=True)
+    snapshot.update(active)
+    report = {name: [] for name in RECONCILE_GROUPS}
+    report.update(status=inputs["status"], invalid_events=inputs["invalid"], errors=inputs["errors"],
+                  suppressed_count=suppressed_count, filtered_out=0)
+    fresh = {}
+    problems = {}
+    decisions, repeats = read_decisions(args.decisions, report)
+    for record in decisions.values():
+        key = record["dedupe_key"]
+        issue = decision_issue(record, snapshot.get(key))
+        if issue:
+            group, reason = issue
+            detail = dict(record, reason=reason)
+            report[group].append(detail)
+            if group != "orphaned_decisions":
+                problems.setdefault(key, {}).setdefault(group, []).append(detail)
+        else:
+            fresh.setdefault(key, []).append(record)
+
+    def issue_priority(record):
+        key = record["dedupe_key"]
+        return event_priority(snapshot[key]) if key in snapshot else (1, True, None, key)
+
+    for group in ("stale_decisions", "rejected_decisions", "orphaned_decisions"):
+        report[group].sort(key=issue_priority)
+    for item in sorted(active.values(), key=event_priority):
+        key = item["dedupe_key"]
+        if SEVERITIES.index(item["severity"]) < SEVERITIES.index(args.min_severity):
+            report["filtered_out"] += 1
+        elif item["outcome"] == "RISK_ALERT":
+            report["risk_alerts"].append(item)
+        elif key not in fresh:
+            issues = problems.get(key, {})
+            report["pending"].append(dict(item, stale_decisions=issues.get("stale_decisions", []),
+                                          rejected_decisions=issues.get("rejected_decisions", [])))
+        else:
+            records = fresh[key]
+            if len({r["action"] for r in records}) > 1:
+                report["conflicted"].append(dict(item, decisions=records))
+                continue
+            latest = max(records, key=lambda r: utc_time(r["decided_at"]))
+            report["resolved"].append(dict(
+                item, action=latest["action"], decided_at=latest["decided_at"],
+                decision_ids=[r["decision_id"] for r in records],
+                actors=list(dict.fromkeys(r["actor"] for r in records if "actor" in r)),
+                duplicate_count=sum(repeats[r["decision_id"]] for r in records)))
+    report["counts"] = {name: len(report[name]) for name in RECONCILE_GROUPS}
+    report["counts"].update(suppressed=report["suppressed_count"], filtered_out=report["filtered_out"])
+    return report
+
+
+def print_reconciliation(report, markdown):
+    heading = "## " if markdown else ""
+
+    def line(value, indent=""):
+        value = single_line(value)
+        print(indent + "- " + (value.translate(MARKDOWN_ESCAPES) if markdown else value))
+
+    show = decision_display
+
+    def describe(record):
+        return (f"id={show(record['decision_id'])} action={show(record['action'])} "
+                f"actor={show(record.get('actor'))} at={show(record['decided_at'])}")
+
+    print(f"{heading}Attention reconciliation ({report['status']})")
+    print("- " + " ".join(f"{key}={count}" for key, count in report["counts"].items()))
+    for group in RECONCILE_GROUPS:
+        if not report[group]:
+            continue
+        print(f"\n{heading}{group.upper()} ({len(report[group])})")
+        for row in report[group]:
+            if "errors" in row:
+                line(f"{show(row['input'])} line={row['line']} " + ", ".join(row["errors"]))
+            elif "decision_id" in row:
+                line(f"{row['reason']} key={show(row['dedupe_key'])} " + describe(row))
+            else:
+                line(f"[{row['severity']}] task={show(row['task_ref'])} key={show(row['dedupe_key'])} "
+                     f"rev={show(row['source_revision'])} {show(row['summary'])}")
+                if group == "risk_alerts":
+                    continue
+                line(f"gate={show(row['gate_id'])} {show(row['decision']['question'])}", "  ")
+                if group == "resolved":
+                    line(f"action={show(row['action'])} ids={show(row['decision_ids'])} "
+                         f"actors={show(row['actors'])} at={show(row['decided_at'])} "
+                         f"duplicates={row['duplicate_count']}", "  ")
+                elif group == "conflicted":
+                    for record in row["decisions"]:
+                        line(describe(record), "  ")
+                else:
+                    line("allowed=" + show(row["decision"]["allowed_actions"]), "  ")
+                    for record in row["stale_decisions"] + row["rejected_decisions"]:
+                        line(f"{record['reason']} id={show(record['decision_id'])}", "  ")
+
+
+FAIL_GROUPS = {"pending": "pending", "conflict": "conflicted", "stale": "stale_decisions",
+               "rejected": "rejected_decisions"}
+
+
+def reconcile(args):
+    report = collect_reconciliation(args)
+    if args.format == "json":
+        print(json.dumps(report, ensure_ascii=False, default=int))
+    else:
+        print_reconciliation(report, args.format == "markdown")
+    return int(report["status"] == "invalid" or any(
+        getattr(args, "fail_on_" + flag) and report[group] for flag, group in FAIL_GROUPS.items()))
+
+
+class StoreOnce(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error(f"repeated option {option_string}")
+        setattr(namespace, self.dest, self.const if self.nargs == 0 else values)
+
+
+def add_decision_parsers(sub):
+    emit = sub.add_parser("decide", help="emit one human decision to stdout", allow_abbrev=False)
+    compare = sub.add_parser("reconcile", help="compare decisions with active events", allow_abbrev=False)
+    for command, extra in ((emit, "jsonl"), (compare, "markdown")):
+        command.add_argument("inputs", nargs="+", metavar="EVENTS", help="event paths or - for stdin")
+        output = command.add_mutually_exclusive_group()
+        output.add_argument("--format", choices=("text", "json", extra), action=StoreOnce)
+        output.add_argument("--json", dest="format", action=StoreOnce, nargs=0, const="json")
+    for flag in ("event-id", "dedupe-key", "task-ref", "gate-id", "expected-revision",
+                 "actor", "note", "channel", "decided-at", "decision-id"):
+        emit.add_argument("--" + flag, action=StoreOnce)
+    emit.add_argument("--action", required=True, action=StoreOnce)
+    compare.add_argument("--decisions", action="append", required=True, metavar="FILE")
+    compare.add_argument("--min-severity", choices=SEVERITIES, action=StoreOnce)
+    for flag in FAIL_GROUPS:
+        compare.add_argument("--fail-on-" + flag, action="store_true")
+
+
 class InboxParser(argparse.ArgumentParser):
     def error(self, message):
         if sys.argv[1:2] in (["diff"], ["triage"], ["stats"]):
@@ -1404,6 +1794,8 @@ def main():
             review = add_triage_parser(sub)
             if sys.argv[1:2] != ["triage"]:
                 analyze = add_stats_parser(sub)
+                if sys.argv[1:2] != ["stats"]:
+                    add_decision_parsers(sub)
     argv = sys.argv[1:]
     if argv[:1] == ["stats"]:
         # argparse otherwise treats a negative HH:MM offset as another option.
@@ -1413,6 +1805,19 @@ def main():
             if arg == "--tz" and index + 1 < len(argv) and ZONE.fullmatch(argv[index + 1]):
                 argv[index:index + 2] = ["--tz=" + argv[index + 1]]
     args = parser.parse_args(argv)
+
+    if args.command in ("decide", "reconcile"):
+        args.format = args.format or "text"
+        if args.command == "reconcile":
+            args.min_severity = args.min_severity or "low"
+        paths = args.inputs + getattr(args, "decisions", [])
+        if sum(path in STDIN_PATHS for path in paths) > 1:
+            parser.error("only one input may read stdin")
+        if args.command == "decide":
+            if all(getattr(args, key) is None for key in ("event_id", "dedupe_key", "task_ref")):
+                parser.error("decide requires --event-id, --dedupe-key or --task-ref")
+            return decide(args)
+        return reconcile(args)
 
     if args.command == "stats":
         return stats(args, analyze)

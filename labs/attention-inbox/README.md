@@ -123,6 +123,37 @@ python3 scripts/inbox.py triage fixtures/events.jsonl --json --fail-on-interrupt
 
 参数或策略无效时退出码为 1。输入有误时保留有效结果，在 `invalid` 中标明输入和从 1 开始的行号，遇到无效 UTF-8 行时继续处理同一输入的后续行。读取或编码错误另列在 `errors`，退出码为 1。输入有效时默认返回 0。指定 `--fail-on-interrupt` 且最终仍有立即提醒时，打印完整报告后返回 1。
 
+## 用 `decide` 记录选择，用 `reconcile` 核对结果
+
+在 `labs/attention-inbox` 下运行。以下事件、任务、标识和时间均为合成数据。两个命令都只读，结果写到标准输出。`DECISION_RECORDED` 表示已输出一条[决策记录](schema/inbox-decision.schema.json)。保存记录、回写任务和恢复执行仍由原系统负责。
+
+```bash
+python3 scripts/inbox.py decide fixtures/decision-required.json \
+  --task-ref synthetic-release --gate-id publish_release --expected-revision 4 --action hold
+
+set -o pipefail
+python3 scripts/inbox.py decide fixtures/events.jsonl --event-id evt-batch-1 \
+  --expected-revision 1 --action hold --actor synthetic-reviewer \
+  --decided-at 2026-10-06T14:12:00Z --format jsonl \
+  | python3 scripts/inbox.py reconcile fixtures/events.jsonl --decisions - --format markdown
+
+python3 scripts/inbox.py reconcile fixtures/events.jsonl examples/adapter-output.jsonl \
+  --decisions examples/decisions.example.jsonl --json --fail-on-pending --fail-on-conflict
+```
+
+管道示例得到 1 项 `resolved`。最后一条命令用[合成决策](examples/decisions.example.jsonl)核对两个来源，得到 2 项 `resolved`。两个命令都按输入顺序跨文件处理事件。对同一个 `dedupe_key`，每种版本只处理第一次出现的记录，后续新版本替换当前状态。版本同时比较类型和值，整数 `1` 与字符串 `"1"` 是两个版本。例如，后者的完成事件会关闭前者的待决策项，再次收到前者也不会重开。事件和决策输入合计最多用一次 `-` 读取标准输入。
+
+- 事件 JSONL 每行最多 1 MiB（不含行尾换行符）。`decide` 也接受单个多行 JSON 事件对象，从首个非空行起累计最多 1 MiB（含换行符）。事件和决策都拒绝任意层级的重复键和孤立代理码点。只有空格、制表符、回车和换行组成的空行才会跳过。
+- 待决策事件的 `event_id`、`task_ref`、`dedupe_key`、`gate_id` 和每个允许的操作都必须是非空白文本，不能含控制字符或 BOM。不符合决策文本要求的可选来源和归属信息（`source`、`owner`）在生成决策时省略。版本 `source_revision` 可以是符合上述要求的文本，或 −9007199254740991 至 9007199254740991 之间的 JSON 整数（含两端）。JSON Schema 按数值判定整数，命令行还检查原始写法，拒绝 `1.0`、`1e0` 等小数或指数形式。
+- `decide` 接受一个或多个事件文件。至少指定 `--event-id`、`--dedupe-key`、`--task-ref` 之一，可加 `--gate-id`。所有条件合起来必须选中唯一的活跃 `ACTION_REQUIRED`。必填的 `--action` 须在允许列表中。`--expected-revision` 按文本精确核对，输出保留版本原有类型。
+- 可加 `--actor`、`--note`、`--channel` 和 `--decision-id`。`--decided-at` 沿用 `diff` 的时间格式，默认取当前 UTC 时间。默认 ID 由除 ID 本身以外的全部决策字段确定，包括时间和可选的 `actor`、`note`、`channel`、`source`、`owner`。即使只改备注也会生成新 ID。`--format jsonl` 只在成功时输出一行紧凑 JSON，失败信息写到标准错误。
+- `reconcile` 读取事件 JSONL 和一个或多个 `--decisions FILE`。按键查找当前事件，未知键、已静默或仅剩风险的键归入 `orphaned_decisions`。依次核对任务、决策门、版本（含类型）、事件 ID 和允许的操作。任务、门或操作不符归入 `rejected_decisions`，版本或事件 ID 不符归入 `stale_decisions`。
+- 所有决策文件共享一个 ID 表。首次通过格式校验的记录确定该 ID 的全部字段。字段顺序和 JSON 排版不影响比较。相同 ID 和内容只保留一份，按首次出现顺序处理，报告顶层的 `duplicate_count` 统计全部重复次数。同一 ID 的任一字段发生变化（包括增删备注）都会使后来的记录被拒，列入 `invalid_decisions`，原因为 `decision_id_reuse`。该记录不会解决其他任务，报告状态为 `invalid`，即使未指定失败选项也返回 1。
+- 当前有效选择一致时归入 `resolved`，列出操作、决策 ID、决策人、最近决策时间和完全重复的记录数。选择不同归入 `conflicted`，保留全部冲突记录。没有有效选择归入 `pending`，附上对应的过期和被拒记录。
+- `--min-severity`（默认 `low`）筛选以上三组和 `risk_alerts`，过滤数见 `filtered_out`。过期、被拒和无对应待决策项的记录仍完整列出。`suppressed_count` 包含重复、被替代和常规静默的事件。默认文本，可选 `--format markdown`。
+
+文本输出用 JSON 引号和转义显示字符串，用数组显示列表。单值选项不能重复，`--decisions` 可多次指定。两条命令都支持 `--json`（等同于 `--format json`，两者互斥）。参数错误返回 2。输入无效返回 1，`decide` 不生成决策，`reconcile` 保留有效结果，在 `invalid_events` 和 `invalid_decisions` 标明文件、从 1 开始的行号和原因，读取或编码错误另列在 `errors`。正常返回 0。核对时可组合 `--fail-on-pending`、`--fail-on-conflict`、`--fail-on-stale` 和 `--fail-on-rejected`，任一指定分组非空时输出完整报告后返回 1。
+
 ## 用 `stats` 分析提醒噪声和策略影响
 
 在 `labs/attention-inbox` 下运行。以下任务、来源和时间均为合成数据。命令只读，结果写到标准输出。可按顺序传入多个 JSONL 文件，标准输入用 `-` 或 `/dev/stdin`，最多一次。若用 `--policy /dev/stdin` 读取策略，事件必须从文件读取。
@@ -213,7 +244,7 @@ The schema intentionally does not store credentials, private payloads, or execut
 
 ## Adapter contract
 
-Any agent, CLI, daemon, MCP adapter, or workflow may emit this event shape. The adapter owns translation; Attention Inbox owns only validation, escalation, rendering, and dedupe.
+Any agent, CLI, daemon, MCP adapter, or workflow may emit this event shape. The adapter owns translation; Attention Inbox owns only validation, escalation, rendering, dedupe, and decision reconciliation.
 
 Recommended flow:
 
