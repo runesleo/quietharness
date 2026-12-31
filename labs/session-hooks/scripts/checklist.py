@@ -60,8 +60,16 @@ def wants_json(argv):
     return False
 
 
+class PlainFormatter(argparse.HelpFormatter):
+    def __init__(self, prog, **kwargs):
+        if sys.version_info >= (3, 14):
+            kwargs["color"] = False
+        super().__init__(prog, **kwargs)
+
+
 class Parser(argparse.ArgumentParser):
     def __init__(self, *args, **kwargs):
+        kwargs.setdefault("formatter_class", PlainFormatter)
         if sys.version_info >= (3, 14):
             kwargs.setdefault("color", False)
         super().__init__(*args, **kwargs)
