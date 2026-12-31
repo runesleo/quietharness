@@ -152,9 +152,27 @@ The first command prints Markdown. Across two tasks, one receipt claims completi
 - Markdown reports escape values from files. Plain text and the JSON `review` object preserve the original punctuation. JSON `messages` follows the selected report format.
 - Reviews exit `0` by default. With `--fail-on-issues`, receipt issues produce the full report and exit `1`. Task validation follows `brief`. Invalid tasks, directories or time bounds exit `1` with `OPC_REVIEW_ERROR`.
 
+## Company governance audit
+
+`audit` checks organization declarations, role definitions, task ownership, claims, archive status and completion receipts without changing company files. The report groups errors and warnings and gives each finding a code, scope, subject, explanation and suggested fix. All companies, tasks and times below are synthetic.
+
+```bash
+python3 scripts/opc.py audit examples/synthetic-company --now 2026-01-02T09:00:00Z
+python3 scripts/opc.py audit examples/synthetic-company --now 2026-01-02T09:00:00Z --format text --stale-claim-hours 12
+python3 scripts/opc.py --json audit examples/synthetic-company --now 2026-01-02T09:00:00Z --receipts examples/synthetic-company/receipts --fail-on-warnings
+```
+
+The first command prints Markdown and exits `0`. Across four roles, two tasks and one receipt, the only warning is `active_with_completed_receipt`. The completion receipt for `product-release` passes the default `verify` declaration checks while the task remains active. The owner should decide whether to archive it or open a follow-up task. The audit also flags archived tasks without a passing receipt. It never reads artifact contents.
+
+- Audit checks task and receipt fields against their schemas, including archived tasks. Invalid receipt fields or outcomes outside `completed`, `blocked`, `negative_result` and `partial` produce an `invalid_receipt_schema` error. Only a schema-valid `completed` receipt that passes the declaration checks counts toward completion.
+- `--now` defaults to current UTC. Use ISO-8601 for `--now`, task fields `updated_at` and `claimed_at`, and the receipt field `created_at`. Audit treats timestamps without a time zone as UTC and rejects more than six fractional digits in seconds.
+- An active task needs a nonblank claimant for its claim to become stale. The age must strictly exceed `--stale-claim-hours` (default 24). The limit must be finite and nonnegative. Audit rejects negative zero (`-0`) and accepts `0`, which makes any positive age stale. Both claims are exactly 24 hours old. The second command lowers the limit to 12 hours, adding two `stale_claim` warnings to the plain-text report.
+- The company must contain `tasks/`. Missing `organization.json` or `roles.json` produces a warning. Symlinked organization, role, task and receipt files are skipped with warnings. A missing default `receipts/` means zero receipts. A symlink there also triggers `skipped_symlink_dir`. An explicit `--receipts DIR` must be an existing directory and cannot be a symlink. Invalid directory or time inputs exit `1` with `OPC_AUDIT_ERROR`.
+- With `--json`, the `audit` object includes `summary`, `findings` and `health`. Counts include role list entries and parsed task and receipt objects, including duplicates. Health is `healthy` for no findings, `warnings_only` for warnings alone and `unhealthy` for any errors. By default only errors cause exit `1`. The third command uses `--fail-on-warnings`, so it prints the full report and exits `1` with health still `warnings_only`.
+
 ## Input errors and JSON output
 
-All nine commands accept `--json` after the subcommand name or at the end of the arguments, as in `python3 scripts/opc.py status examples/synthetic-company --json`. stdout contains one JSON object with `command`, `ok`, `exit_code`, and the usual stdout lines in `messages`. stderr stays empty. On success, `status` also includes the `status` object and `verify` includes `scope` (default `declarations_only`).
+All commands accept `--json` after the subcommand name or at the end of the arguments, as in `python3 scripts/opc.py status examples/synthetic-company --json`. stdout contains one JSON object with `command`, `ok`, `exit_code`, and the usual stdout lines in `messages`. stderr stays empty. On success, `status` also includes the `status` object and `verify` includes `scope` (default `declarations_only`).
 
 After `--`, `--json` is a positional argument. With JSON output enabled, missing arguments and unknown options exit `2` with `error` set to `usage_error`. `--help` still prints help text. Plain output escapes characters the output encoding cannot represent.
 
