@@ -152,9 +152,27 @@ python3 scripts/opc.py review examples/synthetic-company --receipts examples/syn
 - Markdown 报告对文件中的值做转义。纯文本和 JSON 的 `review` 对象保留原有标点，`messages` 与所选输出格式一致。
 - 默认返回 `0`。加 `--fail-on-issues` 时，有回执问题就输出完整报告并返回 `1`。任务校验沿用 `brief`。任务、目录或时间范围输入错误返回 `1`，消息以 `OPC_REVIEW_ERROR` 开头。
 
+## 公司治理审计 audit
+
+`audit` 只读核对组织声明、角色定义、任务归属与认领、归档状态和完成回执。报告按错误和警告分组，每项列出代码、范围、对象、原因和修复建议。以下公司、任务和时间均为合成示例。
+
+```bash
+python3 scripts/opc.py audit examples/synthetic-company --now 2026-01-02T09:00:00Z
+python3 scripts/opc.py audit examples/synthetic-company --now 2026-01-02T09:00:00Z --format text --stale-claim-hours 12
+python3 scripts/opc.py --json audit examples/synthetic-company --now 2026-01-02T09:00:00Z --receipts examples/synthetic-company/receipts --fail-on-warnings
+```
+
+第一条命令默认输出 Markdown，返回 `0`。4 个角色、2 项任务、1 条回执中只有一项警告 `active_with_completed_receipt`。任务 `product-release` 已有通过默认 `verify` 声明检查的完成回执，状态仍为活跃。请 Owner 确认是否归档或另开后续任务。审计不读取产物，也会提醒归档后仍缺少有效完成回执的任务。
+
+- 审计按任务和回执的 schema 检查字段，归档任务也接受同样的检查。回执字段无效或结果不属于 `completed`、`blocked`、`negative_result`、`partial` 时，报告错误 `invalid_receipt_schema`。只有格式有效且通过声明检查的 `completed` 回执才算完成凭据。
+- `--now` 默认为当前 UTC 时间。它与任务的 `updated_at`、`claimed_at` 及回执的 `created_at` 都使用 ISO-8601 时间戳。未指定时区时按 UTC 解释，秒的小数部分最多 6 位，超出即报错。
+- 只有活跃任务有非空认领人且认领时长严格超过 `--stale-claim-hours`（默认 24）才算过期。阈值须为有限的非负数，拒绝带负号的零。设为 `0` 时，任何正的认领时长都算过期。示例中两项认领恰好满 24 小时，第二条命令将阈值降至 12 小时，纯文本报告多出两条 `stale_claim` 警告。
+- 公司必须含 `tasks/`。缺少 `organization.json` 或 `roles.json` 时报告警告。组织、角色、任务和回执文件为符号链接时跳过并警告。默认 `receipts/` 缺失时按零条处理，为符号链接时另报 `skipped_symlink_dir`。显式指定的 `--receipts DIR` 必须是已存在的非符号链接目录。目录或时间参数无效时返回 `1`，消息以 `OPC_AUDIT_ERROR` 开头。
+- `--json` 返回的 `audit` 对象含 `summary`、`findings` 和 `health`。统计包含角色列表条目和成功解析的任务、回执对象，重复项也计入。无问题为 `healthy`，仅有警告为 `warnings_only`，有错误为 `unhealthy`。默认有错误才返回 `1`。第三条命令加了 `--fail-on-warnings`，因此输出完整报告后返回 `1`，健康状态仍为 `warnings_only`。
+
 ## 输入错误与 JSON 输出
 
-九个子命令都支持 `--json`，可放在子命令名之后或参数末尾，例如 `python3 scripts/opc.py status examples/synthetic-company --json`。stdout 只输出一个 JSON 对象，包含 `command`、`ok`、`exit_code` 和按行保存原 stdout 的 `messages`，stderr 为空。成功时，`status` 另附 `status` 对象，`verify` 另附 `scope`（默认 `declarations_only`）。
+所有子命令都支持 `--json`，可放在子命令名之后或参数末尾，例如 `python3 scripts/opc.py status examples/synthetic-company --json`。stdout 只输出一个 JSON 对象，包含 `command`、`ok`、`exit_code` 和按行保存原 stdout 的 `messages`，stderr 为空。成功时，`status` 另附 `status` 对象，`verify` 另附 `scope`（默认 `declarations_only`）。
 
 `--` 之后的 `--json` 作为位置参数处理。启用 `--json` 时，缺少必填参数或使用未知选项会返回 `2`，JSON 中的 `error` 为 `usage_error`。`--help` 仍显示帮助文本。纯文本会转义输出编码无法表示的字符。
 

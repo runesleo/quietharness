@@ -837,6 +837,240 @@ with tempfile.TemporaryDirectory(prefix="opc-synthetic-portfolio-") as tmp:
         target.symlink_to(path)
         check_path_error([a, bad], path, "unreadable_json:OSError")
 
+# All audit records, tasks and reference times are synthetic.
+def check_audit(directory, *flags, code=0):
+    args = ["audit", directory, "--now", now, *flags]
+    before = snapshot(directory)
+    output = run(args, code)
+    result = subprocess.run([sys.executable, OPC, *args, "--json"], capture_output=True)
+    assert snapshot(directory) == before
+    assert result.returncode == code and not result.stderr and len(result.stdout.splitlines()) == 1, result
+    envelope = json.loads(result.stdout)
+    report = envelope.pop("audit")
+    assert envelope == dict(command="audit", ok=code == 0, exit_code=code, messages=output.splitlines())
+    assert report["company"] == str(directory) and report["reference_time"] == now
+    items = report["findings"]
+    scopes = ["organization", "roles", "task", "receipt"]
+    assert items == sorted(items, key=lambda f: (f["severity"] != "error", scopes.index(f["scope"]),
+                                                f["subject"], f["code"], f["message"]))
+    assert report["summary"]["finding_count"] == len(items)
+    for severity in ("error", "warning"):
+        assert report["summary"][severity + "_count"] == sum(i["severity"] == severity for i in items)
+    for item in items:
+        assert set(item) == {"severity", "code", "scope", "subject", "message", "remediation"}
+        assert all(isinstance(v, str) and v for v in item.values())
+    return report, output
+
+
+def audit_codes(report):
+    return [item["code"] for item in report["findings"]]
+
+
+baseline, markdown = check_audit(company)
+assert baseline["organization_id"] == "synthetic-opc" and baseline["health"] == "warnings_only"
+assert baseline["stale_claim_hours"] == 24.0
+assert baseline["summary"] == dict(error_count=0, warning_count=1, role_count=4, task_count=2,
+                                   receipt_count=1, finding_count=1)
+assert [(f["severity"], f["scope"], f["subject"], f["code"]) for f in baseline["findings"]] == [
+    ("warning", "task", "product-release", "active_with_completed_receipt")]
+assert markdown.startswith("# OPC Audit") and "## Errors (0)" in markdown and "## Warnings (1)" in markdown
+assert check_audit(company, "--fail-on-warnings", code=1) == (baseline, markdown)
+for flags in (["--json", "audit", company], ["audit", "--json", company]):
+    assert json.loads(run([*flags, "--now", "2026-01-02T17:00:00+08:00"], 0))["audit"] == baseline
+zero_limit, zero_output = check_audit(company, "--stale-claim-hours", "0")
+assert audit_codes(zero_limit).count("stale_claim") == 2
+assert json.dumps(zero_limit["stale_claim_hours"]) == "0.0" and "Claim limit: 0h" in zero_output
+check(["audit", company, "--now", "bad"], 1, "OPC_AUDIT_ERROR invalid_now")
+excess_precision = "2026-01-02T09:00:00.0000001Z"
+check(["audit", company, "--now", excess_precision], 1, "OPC_AUDIT_ERROR invalid_now")
+for value in ("nan", "inf", "-inf", "-1", "-1e2", "-0", "-0.0", "-1e-999", "1e999", "1__2", "-bad", "bad"):
+    check(["audit", company, "--stale-claim-hours", value], 1, "OPC_AUDIT_ERROR invalid_stale_claim_hours")
+
+for fmt in ("markdown", "text"):
+    for value in ("23.999999", "23." + "9" * 32):
+        report, output = check_audit(company, "--format", fmt, "--stale-claim-hours", value)
+        assert f"Claim limit: {value}h" in output and audit_codes(report).count("stale_claim") == 2
+assert "Claim limit: 24h" in markdown
+
+with tempfile.TemporaryDirectory(prefix="opc-synthetic-audit-") as tmp:
+    d = Path(tmp) / "synthetic-company"
+    check(["audit", d], 1, f"OPC_AUDIT_ERROR {d}:company_not_found")
+    d.mkdir()
+    check(["audit", d], 1, f"OPC_AUDIT_ERROR {d}:tasks_dir_not_found")
+    tasks, receipts = d / "tasks", d / "receipts"
+    tasks.mkdir()
+    empty, _ = check_audit(d)
+    assert empty["organization_id"] is None
+    assert audit_codes(empty) == ["missing_organization_file", "missing_roles_file"]
+    org_path, roles_path = d / "organization.json", d / "roles.json"
+    org = dict(schema_version=1, organization_id="synthetic-company", roles=["ops"])
+    role = dict(schema_version=1, role_id="ops", name="Operations", owner="owner-a",
+                responsibilities=["Check synthetic tasks"])
+    task = dict(schema_version=1, id="task-1", owner="ops", status="active", artifacts=[],
+                next_action="Check draft", primary_worker="worker-a", updated_at=now)
+    first = tasks / "first.json"
+    first.write_text(json.dumps(task))
+    org_path.write_text(json.dumps(org))
+    roles_path.write_text(json.dumps([role]))
+    healthy, _ = check_audit(d, "--fail-on-warnings")
+    assert healthy["health"] == "healthy" and healthy["findings"] == []
+    assert healthy["summary"]["receipt_count"] == 0
+
+    # One bad entry must not hide drift or invalidate a known task owner.
+    roles_path.write_text(json.dumps([None, dict(role, role_id="extra")]))
+    first.write_text(json.dumps(dict(task, owner="extra")))
+    assert audit_codes(check_audit(d, code=1)[0]) == [
+        "org_role_missing_definition", "invalid_role_entry", "undeclared_role_definition"]
+    roles_path.write_text(json.dumps([role]))
+
+    # Exactly 0.000013 hours rounds upward in binary floating point.
+    for fraction, expected in (("953200", []), ("953199", ["stale_claim"])):
+        first.write_text(json.dumps(dict(task, claimed_by="worker-a",
+                                         claimed_at="2026-01-02T08:59:59." + fraction)))
+        assert audit_codes(check_audit(d, "--stale-claim-hours", "0.000013")[0]) == expected
+    old = "2026-01-01T08:59:59Z"
+    for claimant in (None, " "):
+        first.write_text(json.dumps(dict(task, claimed_by=claimant, claimed_at=old)))
+        assert audit_codes(check_audit(d)[0]) == ["orphan_claim_timestamp"]
+    first.write_text(json.dumps(dict(task, status="waiting", claimed_by="worker-a", claimed_at=old)))
+    assert audit_codes(check_audit(d)[0]) == []
+
+    # Each malformed field must independently produce an error.
+    invalid_tasks = [dict(task, **{field: value}) for field, values in (
+        ("schema_version", [True, 2]), ("id", [" "]), ("owner", [" "]), ("title", [None]),
+        ("primary_worker", [" ", 1, False, [], {}]), ("claimed_by", [1, False, [], {}]),
+        ("claimed_at", [1, False, [], {}]), ("next_action", [" ", None]),
+        ("artifacts", ["file", [1]]), ("decision_gate", [1, "gate", [], False]),
+        ("hard_gates_pending", [None, [1]]), ("downstream_requires_ack", [1, "false", None]),
+    ) for value in values]
+    for field in ("primary_worker", "next_action"):
+        invalid_tasks.append({k: v for k, v in task.items() if k != field})
+    for i, record in enumerate(invalid_tasks):
+        if record["id"].strip():
+            record["id"] = f"bad-{i}"
+        (tasks / f"bad-{i}.json").write_text(json.dumps(record))
+    first.write_text(json.dumps(dict(task, status="archived", primary_worker=42, claimed_by="worker-a",
+                                     updated_at=excess_precision, claimed_at=excess_precision)))
+    report, _ = check_audit(d, code=1)
+    errors = [f for f in report["findings"] if f["severity"] == "error"]
+    assert sum(f["code"] == "invalid_task_schema" for f in errors) == len(invalid_tasks) + 1
+    assert [f["code"] for f in errors if f["subject"] == task["id"]] == [
+        "archived_still_claimed", "invalid_task_schema", "invalid_timestamp", "invalid_timestamp"]
+    for path in tasks.glob("bad-*.json"):
+        path.unlink()
+    first.write_text(json.dumps(task))
+
+    org_path.write_text(json.dumps(dict(org, roles=["ops", "other", "ops"])))
+    roles_path.write_text(json.dumps([role, role, dict(role, role_id="extra")]))
+    drift, _ = check_audit(d, code=1)
+    assert drift["health"] == "unhealthy"
+    assert audit_codes(drift) == ["duplicate_org_role", "org_role_missing_definition",
+                                  "duplicate_role_id", "undeclared_role_definition"]
+    for fields in (dict(schema_version=True), dict(roles=[]), dict(roles=[{}]),
+                   dict(organization_id=" "), dict(extra=True)):
+        org_path.write_text(json.dumps(dict(org, **fields)))
+        roles_path.write_text(json.dumps([None, dict(role, extra=True), dict(role, schema_version=True),
+                                          dict(role, responsibilities=[" "]), dict(role, name="")]))
+        codes = audit_codes(check_audit(d, code=1)[0])
+        assert "invalid_organization_schema" in codes and codes.count("invalid_role_entry") == 5
+
+    org_path.write_text(json.dumps(org))
+    roles_path.write_text(json.dumps([role]))
+    samples = [
+        dict(id="task-1", status="waiting", claimed_by="worker-a", owner="other"),
+        dict(id="task-2", claimed_at="2026-01-02T09:01:01Z", primary_worker=None, next_action=42),
+        dict(id="task-3", claimed_at="2026-01-01T08:59:59Z", claimed_by="worker-b"),
+        dict(id="task-4", status="archived", claimed_by="worker-a", decision_gate={}),
+        dict(id="task-5", status="parked", claimed_at="bad", claimed_by="worker-a", updated_at=[]),
+        dict(id="task-6", status=[], schema_version=True, artifacts=[1]),
+        dict(id="task-7", claimed_by="worker-a", claimed_at="2026-01-02T09:01:00Z"),
+    ]
+    for i, fields in enumerate(samples):
+        (tasks / f"sample-{i}.json").write_text(json.dumps(dict(task, **fields)))
+    report, _ = check_audit(d, code=1)
+    assert audit_codes(report) == [
+        "claim_missing_timestamp", "duplicate_task_id", "unknown_task_owner", "invalid_task_schema",
+        "archived_still_claimed", "claim_missing_timestamp", "invalid_timestamp", "invalid_timestamp",
+        "invalid_task_schema", "invalid_task_status",
+        "future_claim_timestamp", "missing_next_action", "orphan_claim_timestamp", "unassigned_active_task",
+        "claim_worker_mismatch", "stale_claim", "archived_with_open_gates", "archived_without_valid_receipt"]
+    for path in tasks.glob("sample-*.json"):
+        path.unlink()
+
+    receipts.mkdir()
+    receipt = dict(schema_version=1, worker="worker-a", created_at=now,
+                   receipt_id="receipt-1", task_id="task-1", outcome="completed",
+                   artifacts=["synthetic.txt"], validation=["passed"], owner_writeback=True)
+    proof = receipts / "proof.json"
+    # Otherwise passing declarations cannot cover an archive with an invalid receipt.
+    first.write_text(json.dumps(dict(task, status="archived")))
+    invalid_receipts = [{k: v for k, v in receipt.items() if k != field} for field in receipt]
+    invalid_receipts += [dict(receipt, **fields) for fields in (
+        dict(schema_version=True), dict(receipt_id=" "), dict(task_id=" "), dict(worker=" "),
+        dict(outcome="done"), dict(outcome=[]), dict(created_at="bad"), dict(created_at=excess_precision),
+        dict(artifacts=[1]), dict(artifacts="file"), dict(validation=[False]), dict(validation="passed"),
+        dict(owner_writeback=1), dict(downstream_ack=[]), dict(extra=True))]
+    for record in invalid_receipts:
+        proof.write_text(json.dumps(record))
+        report, _ = check_audit(d, code=1)
+        assert audit_codes(report) == ["invalid_receipt_schema", "archived_without_valid_receipt"], record
+        assert report["findings"][0]["severity"] == "error"
+    for outcome in ("blocked", "negative_result", "partial"):
+        proof.write_text(json.dumps(dict(receipt, outcome=outcome)))
+        assert audit_codes(check_audit(d)[0]) == ["archived_without_valid_receipt"]
+    first.write_text(json.dumps(dict(task, status="archived", downstream_requires_ack=True)))
+    proof.write_text(json.dumps(receipt))
+    orphan = receipts / "orphan.json"
+    orphan.write_text(json.dumps(dict(receipt, task_id="unknown")))
+    report, output = check_audit(d, code=1)
+    assert audit_codes(report) == ["duplicate_receipt_id", "invalid_completion_receipt",
+                                   "archived_without_valid_receipt", "orphan_receipt"]
+    assert "missing_semantic_ack" in report["findings"][1]["message"]
+    orphan.unlink()
+    duplicate = tasks / "duplicate.json"
+    duplicate.write_text(json.dumps(task))
+    assert audit_codes(check_audit(d, code=1)[0]) == [
+        "duplicate_task_id", "invalid_completion_receipt", "active_with_completed_receipt",
+        "archived_without_valid_receipt"]
+    duplicate.unlink()
+    proof.write_text(json.dumps(dict(receipt, downstream_ack={"status": "ADOPTED"})))
+    assert check_audit(d)[0]["health"] == "healthy"
+    alternate = d / "alternate"
+    receipts.rename(alternate)
+    assert check_audit(d, "--receipts", alternate)[0]["health"] == "healthy"
+    for target, reason in [(first, "not_a_directory"), (receipts, "receipts_dir_not_found")]:
+        check(["audit", d, "--receipts", target], 1, f"OPC_AUDIT_ERROR {target}:{reason}")
+    for target in (alternate, d / "absent"):
+        receipts.symlink_to(target, target_is_directory=True)
+        report, _ = check_audit(d)
+        assert audit_codes(report) == ["archived_without_valid_receipt", "skipped_symlink_dir"]
+        assert report["summary"]["receipt_count"] == 0
+        check(["audit", d, "--receipts", receipts], 1, f"OPC_AUDIT_ERROR {receipts}:skipped_symlink_dir")
+        receipts.unlink()
+    alternate.rename(receipts)
+    for path in (org_path, roles_path, first, proof):
+        target = path.with_suffix(".data")
+        path.rename(target)
+        path.symlink_to(target)
+    report, _ = check_audit(d)
+    assert audit_codes(report) == ["skipped_symlink_file"] * 4
+    assert report["organization_id"] is None and report["summary"]["task_count"] == 0
+    for path, body in ((org_path, "[]"), (roles_path, "{}"), (first, "{"), (proof, "null")):
+        path.unlink()
+        path.write_text(body)
+    assert audit_codes(check_audit(d, code=1)[0]) == [
+        "invalid_organization_json", "invalid_roles_json", "invalid_task_json", "invalid_receipt_json"]
+    org_path.write_text(json.dumps(org))
+    roles_path.unlink()
+    proof.unlink()
+    first.write_text(json.dumps(dict(task, id="# [demo]\n*task* | &", owner="<other>")))
+    report, md = check_audit(d, code=1)
+    plain, output = check_audit(d, "--format", "text", code=1)
+    assert plain == report and audit_codes(report) == ["unknown_task_owner", "missing_roles_file"]
+    assert r"\# \[demo\] \*task\* \| &amp;" in md and r"\<other\>" in md
+    assert "# [demo] *task* | &" in output and "<other>" in output and "## " not in output
+
+
 # Synthetic handoff records, labels, credentials and times only.
 with tempfile.TemporaryDirectory(prefix="opc-handoff-") as tmp:
     root = Path(tmp)

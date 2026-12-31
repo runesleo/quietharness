@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse, hashlib, json, math, os, re, secrets, stat, sys
 from collections import Counter
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 
 STATUS_ORDER = ("active", "waiting", "monitoring", "parked", "archived")
@@ -12,12 +13,18 @@ class InputError(Exception):
     """A user-facing input label and reason."""
 
 
-def read_json_bytes(path, label):
-    info = path.stat()
+JSON_LIMIT = 16 * 1024 * 1024
+
+
+def check_json_file(info, label):
     if not stat.S_ISREG(info.st_mode):
         raise InputError(label + "not_a_file")
-    if info.st_size > 16 * 1024 * 1024:
+    if info.st_size > JSON_LIMIT:
         raise InputError(label + "too_large")
+
+
+def read_json_bytes(path, label):
+    check_json_file(path.stat(), label)
     return path.read_bytes()
 
 
@@ -49,9 +56,9 @@ def emit(args, code, messages, **details):
 def reject(args, errors):
     if args.cmd == "portfolio" and not args.json:
         errors = [portfolio_error(error) for error in errors]
-    elif args.cmd in ("review", "portfolio"):
+    elif args.cmd in ("review", "portfolio", "audit"):
         errors = [review_line(error) for error in errors]
-    suffix = "ERROR" if args.cmd in ("lint", "status", "brief", "review", "portfolio", "handoff") else "REJECT"
+    suffix = "ERROR" if args.cmd in ("lint", "status", "brief", "review", "portfolio", "handoff", "audit") else "REJECT"
     prefix = f"OPC_{args.cmd.upper()}_{suffix}"
     return emit(args, 1, [f"{prefix} {error}" for error in errors])
 
@@ -232,7 +239,7 @@ def brief_task(task, now, stale_hours):
     age = (now - updated).total_seconds() / 3600 if updated else None
     decision = bool(task.get("decision_gate"))
     gates = task.get("hard_gates_pending") or []
-    ack = bool(task.get("downstream_requires_ack"))
+    ack = task.get("downstream_requires_ack") is True
     claimant = task.get("claimed_by")
     reasons = []
     if status != "archived":
@@ -860,6 +867,337 @@ def cmd_portfolio(args):
     return emit(args, code, messages, portfolio=portfolio)
 
 
+def audit_open(path, flags):
+    # Recheck the open file and refuse link swaps on platforms with O_NOFOLLOW.
+    return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+
+def reject_json_constant(value):
+    raise ValueError("invalid JSON number")
+
+
+def audit_record(path, scope, add):
+    metadata = scope in ("organization", "roles")
+    try:
+        if path.is_symlink():
+            add("warning", "skipped_symlink_file", scope, path.name,
+                "Skipped a symbolic link.", "Provide a regular JSON file.")
+            return None
+        if metadata and not path.exists():
+            schema = "role" if scope == "roles" else scope
+            shape = "a list of objects" if scope == "roles" else "an object"
+            add("warning", f"missing_{scope}_file", scope, path.name, "File is missing.",
+                f"Create {path.name} with {shape} matching {schema}.schema.json.")
+            return None
+        check_json_file(path.lstat(), "")
+        with open(path, "rb", opener=audit_open) as stream:
+            check_json_file(os.fstat(stream.fileno()), "")
+            data = stream.read(JSON_LIMIT + 1)
+        if len(data) > JSON_LIMIT:
+            raise InputError("too_large")
+        value = json.loads(data.decode("utf-8"), parse_constant=reject_json_constant)
+        if not isinstance(value, list if scope == "roles" else dict):
+            raise InputError("not_a_list" if scope == "roles" else "not_an_object")
+        return value
+    except (InputError, OSError, ValueError, RecursionError) as exc:
+        reason = str(exc) if isinstance(exc, InputError) else type(exc).__name__
+        add("error", f"invalid_{scope}_json", scope, path.name,
+            f"Cannot read record ({reason}).", "Check file access, encoding and JSON structure.")
+        return None
+
+
+def version_one(record):
+    version = record.get("schema_version")
+    return version == 1 and not isinstance(version, bool)
+
+
+def nonempty_strings(values):
+    return isinstance(values, list) and bool(values) and all(map(nonblank_string, values))
+
+
+def audit_metadata(company, add):
+    org = audit_record(company / "organization.json", "organization", add)
+    roles = audit_record(company / "roles.json", "roles", add)
+    organization_id = None
+    declared = None
+    if org is not None:
+        organization_id = nonblank_string(org.get("organization_id"))
+        ids = org.get("roles")
+        if (org.keys() != {"schema_version", "organization_id", "roles"} or not version_one(org)
+                or not organization_id or not nonempty_strings(ids)):
+            add("error", "invalid_organization_schema", "organization", "organization.json",
+                "Invalid organization fields.", "Match organization.schema.json.")
+        else:
+            declared = set(ids)
+        if isinstance(ids, list):
+            for key, count in Counter(filter(nonblank_string, ids)).items():
+                if count > 1:
+                    add("error", "duplicate_org_role", "organization", key,
+                        "Role is listed more than once.", "Keep one declaration per role.")
+
+    defined = set()
+    for index, role in enumerate(roles or []):
+        key = nonblank_string(role.get("role_id")) if isinstance(role, dict) else None
+        if (not key or role.keys() != {"schema_version", "role_id", "name", "owner", "responsibilities"}
+                or not version_one(role) or not nonblank_string(role.get("name"))
+                or not nonblank_string(role.get("owner")) or not nonempty_strings(role.get("responsibilities"))):
+            add("error", "invalid_role_entry", "roles", f"roles.json[{index}]",
+                "Invalid role fields.", "Match role.schema.json and remove extra fields.")
+        if key in defined:
+            add("error", "duplicate_role_id", "roles", key,
+                f"Repeated role ID at entry {index}.", "Give each role a unique ID.")
+        if key:
+            defined.add(key)
+
+    if declared is not None and roles is not None:
+        for key in declared - defined:
+            add("error", "org_role_missing_definition", "organization", key,
+                "Declared role has no definition.", "Define the role in roles.json.")
+        for key in defined - declared:
+            add("warning", "undeclared_role_definition", "roles", key,
+                "Role definition has no declaration.", "List the role in organization.json or retire it.")
+    known = (declared or set()) | defined
+    return organization_id, known, len(roles or [])
+
+
+def string_list(value):
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def audit_task(task, filename, known, now, limit_us, add):
+    task_id = nonblank_string(task.get("id"))
+    subject = task_id or filename
+
+    def issue(severity, code, message, remediation):
+        add(severity, code, "task", subject, message, remediation)
+
+    status = task.get("status")
+    owner = nonblank_string(task.get("owner"))
+    worker = nonblank_string(task.get("primary_worker"))
+    if (not version_one(task) or not task_id or not owner
+            or "primary_worker" not in task or (task["primary_worker"] is not None and not worker)
+            or not nonblank_string(task.get("next_action"))
+            or not string_list(task.get("artifacts"))
+            or not isinstance(task.get("title", ""), str)
+            or not isinstance(task.get("claimed_by"), (str, type(None)))
+            or not isinstance(task.get("claimed_at"), (str, type(None)))
+            or not isinstance(task.get("decision_gate"), (dict, type(None)))
+            or not string_list(task.get("hard_gates_pending", []))
+            or not isinstance(task.get("downstream_requires_ack", False), bool)):
+        issue("error", "invalid_task_schema", f"Invalid task fields in {filename}.",
+              "Match task.schema.json and provide nonblank identifiers and next_action.")
+    if not isinstance(status, str) or status not in VALID_STATUSES:
+        issue("error", "invalid_task_status", "Missing or invalid status.", "Use a status from task.schema.json.")
+    if known and owner and owner not in known:
+        issue("error", "unknown_task_owner", f"Unknown owner {owner}.", "Assign a declared role.")
+
+    claimant = nonblank_string(task.get("claimed_by"))
+    stamp = task.get("claimed_at")
+    has_stamp = stamp is not None and not (isinstance(stamp, str) and not stamp.strip())
+    if claimant and not has_stamp:
+        issue("error", "claim_missing_timestamp", "Claim lacks a timestamp.", "Record claimed_at.")
+    if has_stamp and not claimant:
+        issue("warning", "orphan_claim_timestamp", "Claim timestamp has no claimant.",
+              "Record claimed_by or clear the timestamp.")
+    claimed = review_timestamp(stamp)
+    for field, invalid in (("updated_at", review_timestamp(task.get("updated_at")) is None),
+                           ("claimed_at", stamp is not None and claimed is None)):
+        if invalid:
+            issue("error", "invalid_timestamp", f"Invalid {field}.",
+                  "Use an ISO-8601 timestamp with at most six fractional digits.")
+    if claimed:
+        age = now - claimed
+        age_us = (age.days * 86400 + age.seconds) * 1_000_000 + age.microseconds
+        if age_us < -60_000_000:
+            issue("warning", "future_claim_timestamp", "Claim is over a minute in the future.",
+                  "Check the clock and time zone.")
+
+    if status == "archived":
+        if claimant:
+            issue("error", "archived_still_claimed", "Archived task still has a claimant.",
+                  "Release the claim or reopen the task.")
+        if task.get("hard_gates_pending") or task.get("decision_gate") is not None:
+            issue("warning", "archived_with_open_gates", "Archived task has open gates.",
+                  "Resolve pending gates or reopen the task.")
+        return
+
+    if status == "active":
+        if not nonblank_string(task.get("next_action")):
+            issue("warning", "missing_next_action", "Active task has no next action.",
+                  "Describe the next concrete action.")
+        if not worker and not claimant:
+            issue("warning", "unassigned_active_task", "Active task has no worker or claimant.",
+                  "Assign a primary worker or record a claim.")
+        if worker and claimant and worker != claimant:
+            issue("warning", "claim_worker_mismatch", "Claimant differs from the primary worker.",
+                  "Confirm the handoff and update the assignment.")
+        if claimant and claimed and age_us > limit_us:
+            issue("warning", "stale_claim", "Claim exceeds the age limit.",
+                  "Confirm work is continuing or release the claim.")
+
+
+def valid_receipt_fields(record):
+    strings = ("receipt_id", "task_id", "worker", "created_at")
+    arrays = ("artifacts", "validation")
+    allowed = {*strings, *arrays, "schema_version", "owner_writeback", "outcome", "downstream_ack"}
+    return (record.keys() <= allowed and version_one(record)
+            and all(nonblank_string(record.get(k)) for k in strings)
+            and all(string_list(record.get(k)) for k in arrays)
+            and isinstance(record.get("owner_writeback"), bool)
+            and record.get("outcome") in ("completed", "partial", "blocked", "negative_result")
+            and isinstance(record.get("downstream_ack"), (dict, type(None))))
+
+
+def audit_receipts(paths, tasks, add):
+    seen, completed = {}, set()
+    count = 0
+    for path in paths:
+        receipt = audit_record(path, "receipt", add)
+        if receipt is None:
+            continue
+        count += 1
+        key = nonblank_string(receipt.get("receipt_id"))
+        if key in seen:
+            add("error", "duplicate_receipt_id", "receipt", key,
+                f"ID shared by {seen[key]} and {path.name}.", "Give each receipt a unique ID.")
+        if key:
+            seen.setdefault(key, path.name)
+        if not valid_receipt_fields(receipt) or review_timestamp(receipt.get("created_at")) is None:
+            add("error", "invalid_receipt_schema", "receipt", key or path.name,
+                f"Invalid receipt fields in {path.name}.",
+                "Match receipt.schema.json and use an ISO-8601 created_at with at most six fractional digits.")
+            continue
+        task_id = receipt["task_id"]
+        if task_id not in tasks:
+            add("warning", "orphan_receipt", "receipt", key or path.name,
+                "No matching task.", "Check task_id and restore the referenced task if needed.")
+        elif receipt.get("outcome") == "completed":
+            failures = set()
+            for requires_ack, task in tasks[task_id].items():
+                errors = declaration_errors(task, receipt)
+                if errors:
+                    failures.update(errors)
+                else:
+                    completed.add((task_id, requires_ack))
+            if failures:
+                add("error", "invalid_completion_receipt", "receipt", key or path.name,
+                    "Completion failed verification (" + ", ".join(sorted(failures)) + ").",
+                    "Correct the declarations and rerun verify.")
+    for key, variants in tasks.items():
+        for requires_ack, task in variants.items():
+            covered = (key, requires_ack) in completed
+            if "archived" in task["statuses"] and not covered:
+                add("warning", "archived_without_valid_receipt", "task", key,
+                    "Archived task lacks a valid completion receipt.", "Check the receipt history or reopen the task.")
+            if "active" in task["statuses"] and covered:
+                add("warning", "active_with_completed_receipt", "task", key,
+                    "Active task has a valid completion receipt.", "Archive the task or open a follow-up task.")
+    return count
+
+
+def audit_hours(raw):
+    # Decimal silently strips underscores even outside digit groups.
+    if re.search(r"(?<!\d)_|_(?!\d)", raw):
+        raise InputError("invalid_stale_claim_hours")
+    try:
+        hours = Decimal(raw)
+    except InvalidOperation:
+        raise InputError("invalid_stale_claim_hours") from None
+    if not hours.is_finite() or hours.is_signed() or not math.isfinite(float(hours)):
+        raise InputError("invalid_stale_claim_hours")
+    return hours if hours else Decimal(0)
+
+
+def build_audit(args, hours):
+    now = datetime.now(timezone.utc) if args.now is None else review_timestamp(args.now)
+    if now is None:
+        raise InputError("invalid_now")
+    # Keep all input digits even when the threshold exceeds Decimal's default precision.
+    with localcontext() as context:
+        context.prec = len(hours.as_tuple().digits) + 10
+        limit_us = hours * Decimal(3_600_000_000)
+
+    findings = []
+
+    def add(severity, code, scope, subject, message, remediation):
+        findings.append(dict(severity=severity, code=code, scope=scope, subject=subject,
+                             message=message, remediation=remediation))
+
+    company, paths = company_tasks(args.company)
+    issues = []
+    receipts = receipt_paths(company, args.receipts, issues)
+    for issue in issues:
+        add("warning", issue["reason"], "receipt", issue["file"],
+            "Skipped linked receipts directory.", "Use --receipts with a real directory.")
+    organization_id, known, role_count = audit_metadata(company, add)
+    tasks, sources = {}, {}
+    task_count = 0
+    for path in paths:
+        task = audit_record(path, "task", add)
+        if task is None:
+            continue
+        task_count += 1
+        audit_task(task, path.name, known, now, limit_us, add)
+        key = nonblank_string(task.get("id"))
+        if not key:
+            continue
+        if key in sources:
+            add("error", "duplicate_task_id", "task", key,
+                f"ID shared by {sources[key]} and {path.name}.", "Give each task a unique ID.")
+        sources.setdefault(key, path.name)
+        # Default verification depends only on ID and ACK policy. Preserve both
+        # policies and all closure states even if multiple files share an ID.
+        ack = task.get("downstream_requires_ack") is True
+        variant = tasks.setdefault(key, {}).setdefault(ack, dict(id=key, downstream_requires_ack=ack, statuses=set()))
+        if task.get("status") in ("active", "archived"):
+            variant["statuses"].add(task["status"])
+    receipt_count = audit_receipts(receipts, tasks, add)
+    scopes = ("organization", "roles", "task", "receipt")
+    findings.sort(key=lambda f: (f["severity"] != "error", scopes.index(f["scope"]),
+                                 f["subject"], f["code"], f["message"]))
+    errors = sum(f["severity"] == "error" for f in findings)
+    summary = dict(error_count=errors, warning_count=len(findings) - errors, role_count=role_count,
+                   task_count=task_count, receipt_count=receipt_count, finding_count=len(findings))
+    return dict(company=args.company, organization_id=organization_id,
+                reference_time=now.isoformat().replace("+00:00", "Z"), stale_claim_hours=float(hours),
+                health="unhealthy" if errors else "warnings_only" if findings else "healthy",
+                summary=summary, findings=findings)
+
+
+def render_audit(report, markdown, hours):
+    # Avoid expanding arbitrarily small exponents into huge strings.
+    limit = format(hours, "f") if hours.adjusted() >= -1000 else str(hours)
+    if "." in limit and "E" not in limit:
+        limit = limit.rstrip("0").rstrip(".")
+    counts = report["summary"]
+    name = portfolio_field(report["organization_id"] or report["company"], markdown)
+    lines = [("# " if markdown else "") + "OPC Audit: " + name,
+             f"As of {report['reference_time']} | Health: {report['health']} | "
+             f"Claim limit: {limit}h",
+             f"Roles: {counts['role_count']} | Tasks: {counts['task_count']} | "
+             f"Receipts: {counts['receipt_count']} | Findings: {counts['finding_count']}"]
+    for severity in ("error", "warning"):
+        count = counts[severity + "_count"]
+        lines.extend(["", ("## " if markdown else "") + f"{severity.title()}s ({count})"])
+        if not count:
+            lines.append("None.")
+        for item in report["findings"]:
+            if item["severity"] == severity:
+                subject = portfolio_field(item["subject"], markdown)
+                message = portfolio_field(item["message"], markdown)
+                lines.append(("- " if markdown else "  ") + f"{item['code']} | {item['scope']} | "
+                             f"{subject} | {message} Remediation: {item['remediation']}")
+    return lines
+
+
+def cmd_audit(args):
+    hours = audit_hours(args.stale_claim_hours)
+    report = build_audit(args, hours)
+    counts = report["summary"]
+    code = int(counts["error_count"] > 0 or (args.fail_on_warnings and counts["warning_count"] > 0))
+    return emit(args, code, render_audit(report, args.format == "markdown", hours), audit=report)
+
+
 # Redact source records before projecting them into multiple packet sections.
 _SECRET_NAME = r"(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|authorization)"
 _SECRET_KEY = re.compile(_SECRET_NAME + r"$", re.I)
@@ -949,20 +1287,6 @@ def handoff_json(path, label, **kwargs):
     return record
 
 
-def valid_handoff_receipt(record):
-    strings = ("receipt_id", "task_id", "worker", "created_at")
-    arrays = ("artifacts", "validation")
-    allowed = {*strings, *arrays, "schema_version", "owner_writeback", "outcome", "downstream_ack"}
-    return (record.keys() <= allowed and record.get("schema_version") == 1
-            and not isinstance(record["schema_version"], bool)
-            and all(nonblank_string(record.get(k)) for k in strings)
-            and all(isinstance(record.get(k), list) and all(isinstance(v, str) for v in record[k])
-                    for k in arrays)
-            and isinstance(record.get("owner_writeback"), bool)
-            and record.get("outcome") in ("completed", "partial", "blocked", "negative_result")
-            and isinstance(record.get("downstream_ack"), (dict, type(None))))
-
-
 def handoff_receipts(company, selected, owner, recent, redact):
     receipts, issues = [], []
     for path in receipt_paths(company, None, issues):
@@ -984,7 +1308,7 @@ def handoff_receipts(company, selected, owner, recent, redact):
         source = dict(file=path.name, task_id=task_id)
         if task_id and task_id not in selected:
             issues.append(dict(source, reason="orphan_task_id"))
-        if not created or not valid_handoff_receipt(record):
+        if not created or not valid_receipt_fields(record):
             issues.append(dict(source, reason="malformed"))
             continue
         if declaration_errors(selected.get(task_id, {"id": task_id}), record):
@@ -1280,6 +1604,18 @@ def parse_args():
     p.add_argument("--format", choices=("markdown", "text"), default="markdown")
     p.add_argument("--fail-on-issues", action="store_true", help="exit 1 on receipt issues")
     p.set_defaults(fn=cmd_review)
+    argv = sys.argv[1:]
+    if argv[:2] == ["--json", "audit"]:
+        argv[:2] = ["audit", "--json"]
+    if not argv or argv[0] in ("audit", "-h", "--help"):
+        p = sp.add_parser("audit", description="Audit company governance and receipt closure read-only.")
+        p.add_argument("company")
+        p.add_argument("--receipts", metavar="DIR", help="override the company receipts directory")
+        p.add_argument("--now", metavar="ISO", help="reference time (default current UTC)")
+        p.add_argument("--stale-claim-hours", metavar="H", default="24", help="claim age limit (default 24)")
+        p.add_argument("--format", choices=("markdown", "text"), default="markdown")
+        p.add_argument("--fail-on-warnings", action="store_true", help="exit 1 for warnings as well as errors")
+        p.set_defaults(fn=cmd_audit)
     # Keep the original root usage string on legacy command errors.
     if len(sys.argv) == 1 or sys.argv[1] in ("handoff", "-h", "--help"):
         p = sp.add_parser("handoff", description="Generate a redacted shift handoff packet.")
@@ -1295,7 +1631,6 @@ def parse_args():
         p.add_argument("--fail-on-attention", action="store_true")
         p.set_defaults(fn=cmd_handoff)
     p = sp.add_parser("portfolio", description="Rank companies and summarize blockers and workloads.")
-    argv = sys.argv[1:]
     # Python 3.9 intermixed parsing can drop a leading -- on its second pass.
     end = argv.index("--") if "--" in argv else len(argv)
     literal = argv[end + 1:]
@@ -1324,13 +1659,18 @@ def parse_args():
         args.json = leading_json or args.json
         args.companies.extend(literal)
         return args
-    if argv[:1] == ["handoff"]:
+    if argv and argv[0] in ("handoff", "audit"):
+        thresholds = ("--stale-claim-hours",) if argv[0] == "audit" else ("--recent-hours", "--stale-hours")
         for i in range(end - 2, 0, -1):
-            if argv[i] in ("--recent-hours", "--stale-hours") and argv[i + 1].startswith("-"):
-                try:
-                    float(argv[i + 1])
-                except ValueError:
-                    continue
+            if argv[i] in thresholds and argv[i + 1].startswith("-"):
+                if argv[0] == "audit":
+                    if argv[i + 1].startswith("--"):
+                        continue
+                else:
+                    try:
+                        float(argv[i + 1])
+                    except ValueError:
+                        continue
                 argv[i:i + 2] = [argv[i] + "=" + argv[i + 1]]
         return ap.parse_args(argv)
     return ap.parse_args()
