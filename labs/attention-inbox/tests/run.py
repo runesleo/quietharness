@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import os
+import re
 import select
 import subprocess
 import sys
@@ -1144,6 +1145,313 @@ def test_stats_errors(path, decision):
     expect_error("stats", path, "--policy", policy)
 
 
+def json_lines(*records):
+    return "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in records)
+
+
+def test_decide(path, event, risk, completion):
+    fixture = ROOT / "fixtures/decision-required.json"
+    base = ("--task-ref", event["task_ref"], "--action", "hold")
+    fixed = (*base, "--expected-revision", "4", "--decided-at", "2030-02-03T01:02:03Z",
+             "--actor", "合成审核人", "--note", "等一下", "--channel", "synthetic")
+    raw = cli("decide", fixture, *fixed, "--format", "jsonl")
+    record = json.loads(raw)
+    expect(raw == json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n", raw)
+    expect(record["source_revision"] == 4 and record["decision_id"].startswith("dec-")
+           and record["actor"] == "合成审核人" and record["note"] == "等一下"
+           and record["channel"] == "synthetic" and record["owner"] == event["owner"]
+           and record["source"] == event["source"], record)
+    expect(record == json.loads(cli("decide", "-", *fixed, "--json",
+                                    stdin=fixture.read_text(encoding="utf-8"))), "unstable decision")
+    expect(cli("decide", fixture, *fixed, "--decision-id", "synthetic-id") ==
+           'DECISION_RECORDED id="synthetic-id" task="synthetic-release" gate="publish_release" action="hold" rev=4\n',
+           "decision token")
+    other = dict(event, dedupe_key="synthetic-alt", event_id="synthetic-alt", source_revision="rev-4",
+                 decision=dict(event["decision"], gate_id="synthetic-other"))
+    path.write_text(json_lines(other), encoding="utf-8")
+    chosen = json.loads(cli("decide", fixture, path, *base, "--gate-id", "synthetic-other",
+                            "--expected-revision", "rev-4", "--format=json"))
+    expect(chosen["source_revision"] == "rev-4" and chosen["decided_at"].endswith("Z")
+           and mod.utc_time(chosen["decided_at"]), chosen)
+    expect("ambiguous" in cli("decide", fixture, path, *base, code=1), "ambiguous task")
+    for flag, value in (("--action", "bad"), ("--gate-id", "wrong"), ("--expected-revision", "04"),
+                        ("--decided-at", "2030-02-30"), ("--decision-id", " "), ("--actor", "a\n"),
+                        ("--note", "\x7f"), ("--channel", "\ufeff"), ("--action", "hold\t")):
+        options = base[:2] if flag == "--action" else base
+        error = json.loads(cli("decide", fixture, *options, flag, value, "--json", code=1))
+        expect(error["status"] == "invalid" and error["errors"], error)
+        if flag == "--action":
+            expect("approve_publish" in str(error), error)
+    for replacement in (risk, completion):
+        rows = json_lines(event, dict(replacement, dedupe_key=event["dedupe_key"], source_revision=5), event)
+        cli("decide", "-", *base, stdin=rows, code=1)
+    for args in (("--action", "hold"), ("--event-id", "x"), (*base, "-"), (*base, "--json", "--format=json")):
+        expect_error("decide", "-", *args, code=2)
+    expect_error("decide", fixture, *base, "--expected-revision", "3", "--format=jsonl")
+    schema = mod.load_json(ROOT / "schema/inbox-decision.schema.json")
+    policy = mod.load_json(ROOT / "schema/inbox-policy.schema.json")
+    expect(schema["additionalProperties"] is False
+           and schema["properties"]["decided_at"] == policy["$defs"]["mute"]["properties"]["until"]
+           and set(schema["required"]) <= record.keys() <= schema["properties"].keys(), schema)
+    expect(not mod.validate_attention_decision(record), record)
+    for key in schema["required"]:
+        expect(mod.validate_attention_decision({k: v for k, v in record.items() if k != key}), key)
+    for key, value in (("source_revision", True), ("source_revision", " "), ("schema_version", True),
+                       ("decided_at", "2030-01-01T24:00Z"), ("actor", "\x80"), ("extra", "x")):
+        expect(mod.validate_attention_decision(dict(record, **{key: value})), key)
+
+
+def test_reconcile(path, event, risk, completion):
+    example = ROOT / "examples/decisions.example.jsonl"
+    events = ROOT / "fixtures/events.jsonl"
+    adapter = ROOT / "examples/adapter-output.jsonl"
+    flags = ("--fail-on-conflict", "--fail-on-stale", "--fail-on-pending", "--fail-on-rejected")
+    report = json.loads(cli("reconcile", events, adapter, "--decisions", example, "--json", *flags))
+    expect([r["source_revision"] for r in report["resolved"]] == [1, "rev-3"]
+           and report["suppressed_count"] == 3, report)
+    path.write_text(json_lines(event, risk, completion), encoding="utf-8")
+    before = path.read_bytes()
+    decision = json.loads(cli("decide", path, "--dedupe-key", event["dedupe_key"], "--action", "hold",
+                              "--decided-at", "2030-01-01", "--actor", "合成", "--json"))
+    args = ("reconcile", path, "--decisions", "-")
+
+    def review(*records, options=(), code=0):
+        return json.loads(cli(*args, *options, "--json", stdin=json_lines(*records), code=code))
+
+    second = dict(decision, decision_id="synthetic-second", actor="second", decided_at="20300102T000000Z")
+    resolved = review(decision, decision, second)["resolved"][0]
+    expect(resolved["action"] == "hold" and resolved["duplicate_count"] == 1
+           and resolved["decision_ids"] == [decision["decision_id"], "synthetic-second"]
+           and resolved["actors"] == ["合成", "second"] and resolved["decided_at"] == second["decided_at"], resolved)
+    opposite = dict(second, action="approve_publish")
+    conflict = review(decision, opposite, options=("--fail-on-conflict",), code=1)
+    expect(conflict["conflicted"][0]["decisions"] == [decision, opposite] and not conflict["resolved"]
+           and not conflict["pending"], conflict)
+    markdown = cli(*args, "--format", "markdown", stdin=json_lines(decision, opposite))
+    expect("## CONFLICTED" in markdown and "合成" in markdown and "hold" in markdown, markdown)
+    stale = [dict(decision, source_revision="4"), dict(decision, event_id="old")]
+    rejected = [dict(decision, task_ref="other", gate_id="wrong"), dict(decision, gate_id="wrong"),
+                dict(decision, action="other")]
+    orphans = [dict(decision, dedupe_key=key) for key in ("unknown", risk["dedupe_key"], completion["dedupe_key"])]
+    bad = stale + rejected + orphans
+    for index, row in enumerate(bad):
+        row["decision_id"] = f"synthetic-bad-{index}"
+    report = review(*bad)
+    for group, reasons in (("stale_decisions", ["revision_mismatch", "event_id_mismatch"]),
+                           ("rejected_decisions", ["task_ref_mismatch", "gate_mismatch", "disallowed_action"]),
+                           ("orphaned_decisions", ["not_action_required", "not_action_required", "unknown_dedupe_key"])):
+        expect([row["reason"] for row in report[group]] == reasons, report)
+        if group != "orphaned_decisions":
+            expect(report["pending"][0][group] == report[group], report)
+    for flag, records in (("--fail-on-pending", []), ("--fail-on-stale", stale + [decision]),
+                          ("--fail-on-rejected", rejected + [decision])):
+        expect(review(*records, options=(flag,), code=1)["status"] == "ok", flag)
+    filtered = review(options=("--min-severity", "high", "--fail-on-pending"))
+    expect(filtered["filtered_out"] == 1 and filtered["counts"]["risk_alerts"] == 1, filtered)
+    expect(review(options=("--min-severity", "critical"))["counts"]["filtered_out"] == 2, filtered)
+    text = cli(*args, stdin=json_lines(*bad))
+    expect("PENDING" in text and "revision_mismatch" in text and "RISK_ALERTS" in text, text)
+    expect(path.read_bytes() == before, "event input changed")
+    bumped = dict(event, source_revision=5, event_id="synthetic-new")
+    more = [dict(event, dedupe_key=k, severity="critical", occurred_at=t)
+            for k, t in (("c", "2030-01-02"), ("b", "2030-01-01"), ("a", "2030-01-01"))]
+    saved = path.with_suffix(".decisions")
+    saved.write_text(json_lines(decision), encoding="utf-8")
+    report = json.loads(cli("reconcile", path, "-", "--decisions", saved, "--decisions", example,
+                            "--json", stdin=json_lines(bumped, event, *more)))
+    expect([r["dedupe_key"] for r in report["pending"]] == ["a", "b", "c", event["dedupe_key"]]
+           and report["pending"][-1]["stale_decisions"][0]["reason"] == "revision_mismatch", report)
+    expect(saved.read_text(encoding="utf-8") == json_lines(decision), "decision input changed")
+    expect_error("reconcile", "-", "--decisions", "-", code=2)
+    expect_error(*args, "--json", "--format", "json", code=2)
+    expect_error("reconcile", path, code=2)
+
+
+def test_decision_errors(path):
+    events = (ROOT / "fixtures/events.jsonl").read_bytes()
+    record = json.loads((ROOT / "examples/decisions.example.jsonl").read_bytes().splitlines()[0])
+    decisions = path.with_suffix(".bad")
+    missing = path.with_suffix(".absent")
+    path.write_bytes(events + b"bad\n\xff\n")
+    decisions.write_bytes(b"\n{\n\xff\n" + json_lines(dict(record, source_revision=True), record).encode())
+    report = json.loads(cli("reconcile", path, missing, "--decisions", decisions, "--decisions", missing,
+                            "--json", code=1))
+    expect(report["status"] == "invalid" and len(report["resolved"]) == 1
+           and [r["line"] for r in report["invalid_events"]] == [4, 5]
+           and [r["line"] for r in report["invalid_decisions"]] == [2, 3, 4]
+           and report["invalid_decisions"][-1]["errors"] == ["source_revision"]
+           and report["invalid_decisions"][0]["input"] == str(decisions)
+           and [r["errors"] for r in report["errors"]] == [["utf8"], ["read"]] * 2, report)
+    for source in (path, missing):
+        error = json.loads(cli("decide", source, "--event-id", record["event_id"], "--action", "hold",
+                               "--json", code=1))
+        expect(error["errors"], error)
+
+
+def synthetic_decision(event, *options):
+    return json.loads(cli("decide", "-", "--task-ref", event["task_ref"], "--action", "hold",
+                          "--decided-at", "2030-01-01", "--json", *options, stdin=json_lines(event)))
+
+
+def test_typed_snapshot(path, event, risk, completion):
+    first = dict(event, source_revision=1)
+    old = synthetic_decision(first)
+    for replacement, group in ((completion, None), (risk, "risk_alerts"), (event, "pending")):
+        latest = dict(replacement, dedupe_key=first["dedupe_key"], source_revision="1")
+        rows = json_lines(first, latest, first, latest, first)
+        path.write_text(rows, encoding="utf-8")
+        args = ("decide", "-", "--task-ref", event["task_ref"], "--action", "hold", "--json")
+        result = json.loads(cli(*args, stdin=rows, code=0 if group == "pending" else 1))
+        report = json.loads(cli("reconcile", path, "--decisions", "-", "--json", stdin=json_lines(old)))
+        expect(not report["resolved"] and report["suppressed_count"] == (4 if group else 5), report)
+        if group:
+            expect(report[group][0]["source_revision"] == "1", report)
+        if group == "pending":
+            expect(result["source_revision"] == "1" and report["stale_decisions"], report)
+            matched = json.loads(cli("reconcile", path, "--decisions", "-", "--json", stdin=json_lines(result)))
+            expect(matched["resolved"][0]["source_revision"] == "1", matched)
+        else:
+            expect(not report["pending"] and report["orphaned_decisions"], report)
+
+
+def test_decision_identity(path, event):
+    record = synthetic_decision(event)
+    changes = dict(actor="synthetic", note="新", channel="合成", source="other", owner="other")
+    for key, value in changes.items():
+        if key in ("source", "owner"):
+            other = synthetic_decision(dict(event, **{key: value}))
+        else:
+            other = synthetic_decision(event, "--" + key, value)
+        expect(other["decision_id"] != record["decision_id"], other)
+    second = dict(event, event_id="second", task_ref="second", dedupe_key="second")
+    path.write_text(json_lines(event, second), encoding="utf-8")
+    saved = path.with_suffix(".ids")
+    saved.write_text(json_lines(record), encoding="utf-8")
+    reused = dict(synthetic_decision(second), decision_id=record["decision_id"])
+    changes.update(event_id="other", task_ref="other", dedupe_key="other", gate_id="other",
+                   source_revision="4", action="approve_publish", decided_at="2030-01-02")
+    incompatible = [dict(record, **{k: v}) for k, v in changes.items()] + [reused]
+    report = json.loads(cli("reconcile", path, "--decisions", saved, "--decisions", "-", "--json",
+                            stdin=json_lines(dict(reversed(list(record.items()))), *incompatible), code=1))
+    expect(report["status"] == "invalid" and report["resolved"][0]["duplicate_count"] == 1
+           and [r["task_ref"] for r in report["pending"]] == ["second"]
+           and report["invalid_decisions"] == [dict(input="-", line=i+2, errors=["decision_id_reuse"])
+                                               for i in range(len(incompatible))], report)
+
+
+def test_decision_contract(path, event):
+    schema = mod.load_json(ROOT / "schema/inbox-decision.schema.json")
+    pattern = re.compile(schema["$defs"]["text"]["pattern"])
+    bound = 9007199254740991
+    expect(schema["properties"]["source_revision"]["anyOf"] ==
+           [{"$ref": "#/$defs/text"}, dict(type="integer", minimum=-bound, maximum=bound)], schema)
+    record = synthetic_decision(event)
+    for value in (bound, -bound, 0, "1", "😀", bound+1, -bound-1, 1.0, float("inf"), float("nan"),
+                  True, None, "\ud800", "a\udfff", "\x1c", " "):
+        valid = value in ("1", "😀") or type(value) is int and abs(value) <= bound
+        candidate = dict(record, source_revision=value)
+        expect((not mod.validate_attention_decision(candidate)) == valid, repr(value))
+        expect(("decision" in mod.parse_decision(json.dumps(candidate))) == valid, repr(value))
+        if isinstance(value, str):
+            expect(bool(pattern.fullmatch(value)) == valid, repr(value))
+    for token in ("1.0", "1e0", "1e309", "NaN", "Infinity", "-Infinity"):
+        raw = json.dumps(record).replace('"source_revision": 4', '"source_revision": ' + token)
+        expect("errors" in mod.parse_decision(raw), token)
+    for key in ("actor", "action", "task_ref", "note"):
+        candidate = dict(record, **{key: "a\ud800"})
+        expect(mod.validate_attention_decision(candidate) and "errors" in mod.parse_decision(json.dumps(candidate)), key)
+
+    bad = [dict(event, **{key: "x\n"}) for key in ("event_id", "task_ref", "dedupe_key")]
+    bad.extend(dict(event, source_revision=value) for value in ("", " ", 1.0, bound+1))
+    bad.extend(dict(event, decision=dict(event["decision"], **fields)) for fields in
+               (dict(gate_id="gate\t"), dict(allowed_actions=["hold", "bad\x7f"])))
+    for item in bad:
+        cli("decide", "-", "--event-id", item["event_id"], "--action", "hold", stdin=json_lines(item), code=1)
+    path.write_text(json_lines(*bad), encoding="utf-8")
+    report = json.loads(cli("reconcile", path, "--decisions", "-", "--json", stdin="", code=1))
+    expect(len(report["invalid_events"]) == len(bad) and not report["pending"], report)
+    for rev in (bound, -bound, "合成😀"):
+        item = dict(event, source_revision=rev, source="source\n", owner="owner\ufeff")
+        record = synthetic_decision(item)
+        expect(not mod.validate_attention_decision(record) and "source" not in record and "owner" not in record,
+               record)
+        path.write_text(json_lines(item), encoding="utf-8")
+        report = json.loads(cli("reconcile", path, "--decisions", "-", "--json", stdin=json_lines(record)))
+        expect(report["resolved"][0]["source_revision"] == rev, report)
+
+
+def test_decision_input(path, event):
+    raw = json_lines(event)
+    record = synthetic_decision(event)
+    args = ("decide", "-", "--event-id", event["event_id"], "--action", "hold")
+    limit = 1024 * 1024
+    pretty = json.dumps(event, indent=2)
+    cli(*args, stdin=pretty.ljust(limit))
+    expect("object_too_long" in cli(*args, stdin=pretty.ljust(limit+1), code=1), "multiline cap")
+    path.write_text(raw.rstrip().ljust(limit+1), encoding="utf-8")
+    for command in (args, ("reconcile", path, "--decisions", "-")):
+        expect("line_too_long" in cli(*command, stdin=path.read_text() if command == args else "", code=1),
+               "event line cap")
+    duplicates = [raw.replace('"event_id":', '"event_id":"other","event_id":'),
+                  raw.replace('"required": true', '"required": false,"required": true')]
+    for data in duplicates + ["\x1c\n" + raw, raw + "\x1c\n"]:
+        cli(*args, stdin=data, code=1)
+    path.write_text(" \t\r\n\x1c\n" + "".join(duplicates) + raw + "\x1c\n", encoding="utf-8")
+    report = json.loads(cli("reconcile", path, "--decisions", "-", "--json", code=1,
+                            stdin="\x1c\n" + json_lines(record) + "\x1c\n"))
+    expect([r["line"] for r in report["invalid_events"]] == [2, 3, 4, 6]
+           and [r["line"] for r in report["invalid_decisions"]] == [1, 3] and report["resolved"], report)
+    for flag in ("event-id", "dedupe-key", "task-ref", "gate-id", "expected-revision", "action",
+                 "actor", "note", "channel", "decided-at", "decision-id", "format"):
+        value = "text" if flag == "format" else "x"
+        extra = () if flag in ("event-id", "action") else ("--" + flag, value)
+        expect_error(*args, *extra, "--" + flag + "=" + value, code=2)
+    compare = ("reconcile", path, "--decisions", "-")
+    for extra in (("--format=text", "--format=json"), ("--min-severity", "low", "--min-severity=high"),
+                  ("--json", "--json")):
+        expect_error(*compare, *extra, code=2)
+
+    identity = "x action=approve_publish"
+    actor = 'a,b "quoted"'
+    output = cli(*args, "--decision-id", identity, stdin=raw)
+    expect('id="x action=approve_publish" task=' in output and 'action="hold"' in output, output)
+    path.write_text(raw, encoding="utf-8")
+    output = cli(*compare, stdin=json_lines(dict(record, decision_id=identity, actor=actor)))
+    expect('ids=["x action=approve_publish"]' in output and "actors=" + json.dumps([actor]) in output, output)
+    expect('allowed=["approve_publish","hold"]' in cli(*compare, stdin=""), "ambiguous actions")
+
+
+def test_decision_memory(path, event):
+    if not sys.platform.startswith("linux"):
+        return
+    import resource
+
+    def limit_memory():
+        limit = 64 * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+
+    record = synthetic_decision(event, "--note", "x" * 8192)
+    block = json_lines(record).encode() * 128
+    with path.open("wb") as stream:
+        stream.write(b"{\n")
+        for _ in range(65):
+            stream.write(b" " * 65535 + b"\n")
+        offset = stream.tell()
+        for _ in range(65):
+            stream.write(block)
+    proc = subprocess.run([sys.executable, SCRIPT, "decide", path, "--task-ref", event["task_ref"],
+                           "--action", "hold", "--json"], preexec_fn=limit_memory, capture_output=True)
+    expect(proc.returncode == 1 and not proc.stderr and json.loads(proc.stdout)["status"] == "invalid", proc)
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        saved = path.with_suffix(".events")
+        saved.write_text(json_lines(event), encoding="utf-8")
+        proc = subprocess.run([sys.executable, SCRIPT, "reconcile", saved, "--decisions", "-", "--json"],
+                              stdin=stream, preexec_fn=limit_memory, capture_output=True)
+    expect(proc.returncode == 0 and not proc.stderr
+           and json.loads(proc.stdout)["resolved"][0]["duplicate_count"] == 65 * 128 - 1, proc)
+
+
 def main():
     decision = load("decision-required.json")
     waiting = load("internal-waiting.json")
@@ -1188,6 +1496,14 @@ def main():
         test_stats_streams(path, decision)
         test_stats_revisions(path, decision, completion)
         test_stats_escaping(path, decision)
+        test_decide(path, decision, risk, completion)
+        test_reconcile(path, decision, risk, completion)
+        test_decision_errors(path)
+        test_typed_snapshot(path, decision, risk, completion)
+        test_decision_identity(path, decision)
+        test_decision_contract(path, decision)
+        test_decision_input(path, decision)
+        test_decision_memory(path, decision)
 
     print("ATTENTION_INBOX_TEST_OK")
 

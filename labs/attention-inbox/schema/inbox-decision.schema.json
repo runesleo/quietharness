@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/attention-inbox/inbox-decision.schema.json",
+  "title": "AttentionDecision",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "decision_id",
+    "event_id",
+    "task_ref",
+    "dedupe_key",
+    "gate_id",
+    "source_revision",
+    "action",
+    "decided_at"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "decision_id": {
+      "$ref": "#/$defs/text"
+    },
+    "event_id": {
+      "$ref": "#/$defs/text"
+    },
+    "task_ref": {
+      "$ref": "#/$defs/text"
+    },
+    "dedupe_key": {
+      "$ref": "#/$defs/text"
+    },
+    "gate_id": {
+      "$ref": "#/$defs/text"
+    },
+    "source_revision": {
+      "description": "The CLI requires integer JSON tokens for numeric revisions (no fractions or exponents).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/text"
+        },
+        {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        }
+      ]
+    },
+    "action": {
+      "$ref": "#/$defs/text"
+    },
+    "decided_at": {
+      "type": "string",
+      "description": "The CLI also checks calendar validity and UTC conversion.",
+      "pattern": "^[0-9]{4}(-?)(0[1-9]|1[0-2])\\1(0[1-9]|[12][0-9]|3[01])([T ]([01][0-9]|2[0-3])(:?)[0-5][0-9](\\6[0-5][0-9]([.,][0-9]{1,6})?)?(Z|[+-]([01][0-9]|2[0-3])(:?[0-5][0-9])?)?)?(?![\\s\\S])"
+    },
+    "actor": {
+      "$ref": "#/$defs/text"
+    },
+    "note": {
+      "$ref": "#/$defs/text"
+    },
+    "source": {
+      "$ref": "#/$defs/text"
+    },
+    "owner": {
+      "$ref": "#/$defs/text"
+    },
+    "channel": {
+      "$ref": "#/$defs/text"
+    }
+  },
+  "$defs": {
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[ \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*[^\\u0000-\\u001f\\u007f-\\u009f\\ufeff\\ud800-\\udfff \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000][^\\u0000-\\u001f\\u007f-\\u009f\\ufeff\\ud800-\\udfff]*(?![\\s\\S])"
+    }
+  }
+}
