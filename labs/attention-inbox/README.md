@@ -123,6 +123,30 @@ python3 scripts/inbox.py triage fixtures/events.jsonl --json --fail-on-interrupt
 
 参数或策略无效时退出码为 1。输入有误时保留有效结果，在 `invalid` 中标明输入和从 1 开始的行号，遇到无效 UTF-8 行时继续处理同一输入的后续行。读取或编码错误另列在 `errors`，退出码为 1。输入有效时默认返回 0。指定 `--fail-on-interrupt` 且最终仍有立即提醒时，打印完整报告后返回 1。
 
+## 用 `stats` 分析提醒噪声和策略影响
+
+在 `labs/attention-inbox` 下运行。以下任务、来源和时间均为合成数据。命令只读，结果写到标准输出。可按顺序传入多个 JSONL 文件，标准输入用 `-` 或 `/dev/stdin`，最多一次。若用 `--policy /dev/stdin` 读取策略，事件必须从文件读取。
+
+```bash
+python3 scripts/inbox.py stats fixtures/events.jsonl --top 3
+python3 scripts/inbox.py stats fixtures/events.jsonl - --format markdown \
+  --since 2026-10-06T00:00:00Z --until 2026-10-12T23:59:59.999999Z \
+  --tz +08:00 < examples/adapter-output.jsonl
+python3 scripts/inbox.py stats fixtures/events.jsonl examples/adapter-output.jsonl \
+  --policy examples/policy.example.json --now 2030-01-02T00:00:00Z --max-interrupts 1 --json
+```
+
+第一条命令读取 3 条有效事件。一次重复投递和一次常规完成都被静默，剩下 1 条待决策提醒，基线降噪率为 66.7%。
+
+- **统计范围**。`summary` 和 `breakdowns.by_input` 的原始行数（忽略空行）、有效数和无效数覆盖全部输入。可单独或同时指定 `--since`、`--until`，两端均包含，时间格式同 `diff`。先按 `occurred_at` 筛选，再按 `triage` 的输入顺序跨文件去重、替代和分类。时间无法解析的有效事件计入 `summary.window.unknown_timestamp_events`，不参与日期和小时统计。指定任一边界时，这些事件也计入 `filtered_out_by_window` 并排除在窗口外。
+- **基线和排名**。`unique_keys` 包含窗口内已静默的键。基线提醒数为仍有效的待决策和风险提醒之和，提醒率与降噪率分别为提醒数和静默数占窗口内有效事件的百分比。分母为零时返回 0.0%。来源按静默数、总数降序，任务和负责人按总数、提醒数降序，决策门和静默原因按次数降序，同分按名称升序。重复和被替代的事件归入各自原始来源和发生时间。
+- **决策门**。`breakdowns.by_gate` 只统计窗口内最终仍有效的 `ACTION_REQUIRED` 事件，计数之和等于 `summary.baseline.action_required`。重复投递、被后续修订或完成事件替代的决策和其他静默事件均不计入。
+- **时间分布**。`cadence` 按日及小时汇总非空时段，并列出提醒最多的所有小时。没有提醒时峰值列表为空。`--tz` 默认为 UTC，接受与 `quiet_hours.timezone` 相同的固定偏移（如 `Z`、`+08:00`、`-0500`），仅影响分桶。窗口时间统一显示为 UTC。若换算后本地年份超出 0001–9999，事件仍参与基线统计，并计入窗口和时间分布的未知时间数。`cadence.unknown_timestamp_events` 只计窗口内时间无法解析或本地日期越界的事件。按日和按小时的总数都等于 `in_window_events` 减去该值。
+- **策略试算**。未指定 `--policy` 时 `policy_impact` 为 `null`，显式传入 `--now` 或 `--max-interrupts` 会报错并返回 1。指定后，按上文 `triage` 的顺序对基线提醒应用策略。`--now` 默认取当前 UTC 时间，可固定评估时刻以复现实验。`--max-interrupts` 用正整数覆盖策略上限。`deferred` 含超额延后，`snoozed` 为静音命中数，`policy_suppressed` 仅计策略新增静默。`by_rule` 和 `by_mute` 按命中的首条规则或静音 ID 计数，后续延后仍保留命中。`baseline_interrupts` 等于 `policy_interrupts`、`deferred`、`snoozed` 和 `policy_suppressed` 之和。`interrupt_reduction_pct` 以基线提醒数为分母，`noise_reduction_pct` 以窗口内有效事件数为分母。
+- **试用指标**。按 [PRODUCT.md](PRODUCT.md) 评估时请选取一周数据。`pilot_readiness` 以不同来源数和基线提醒数检查 2 个来源、5 次有意义提醒的目标。`decision_events` 只统计待决策提醒，手机端是否完成 3 次决策需要另行核实。
+- **行长限制**。`stats` 每个 JSONL 物理行最多 1 MiB（1,048,576 字节，不含 LF 或 CRLF）。超长行即使全是空白也会在 `invalid` 中记一次 `line_too_long`，随后继续读取下一行。
+- **输出和错误**。默认文本会清理控制字符并用 JSON 双引号包围字符串，`--format markdown` 转义标记。两者的排名表默认各显示前 10 行，可用正整数 `--top` 调整。`--json` 等同于 `--format json`，返回完整排名，不能与其他格式混用。无效 JSON、事件校验失败或无效 UTF-8 行在 `invalid` 中列出输入名和从 1 开始的行号。编码和读取错误另列在 `errors`，文件读取失败不算一条无效事件。输入有误时保留有效结果并返回 1，参数或策略错误也返回 1，正常返回 0。
+
 ## Built-in adapters with `adapt`
 
 `adapt` reads an existing checklist or OPC task artifact and emits schema-valid `AttentionEvent` JSONL to stdout, ready to pipe into `batch` or `digest`. Use `set -o pipefail` in Bash so upstream adapter errors are not masked by the downstream reader.

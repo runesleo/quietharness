@@ -32,6 +32,8 @@ def cli(command, *args, code=0, stdin=None):
     proc = subprocess.run([sys.executable, SCRIPT, command, *args], capture_output=True,
                           encoding="utf-8", input=stdin)
     expect(proc.returncode == code and not proc.stderr, f"{command} {args}: {proc}")
+    if command == "stats" and ("--json" in args or "--format=json" in args):
+        check_stats_counts(json.loads(proc.stdout))
     return proc.stdout
 
 
@@ -236,6 +238,25 @@ def test_streaming(path, event):
                                   preexec_fn=limit_memory, stdout=subprocess.DEVNULL,
                                   stderr=subprocess.PIPE)
             expect(proc.returncode == 0 and not proc.stderr, f"large batch: {proc}")
+
+        proc = subprocess.run([sys.executable, SCRIPT, "stats", path, "--json"],
+                              preexec_fn=limit_memory, capture_output=True)
+        expect(proc.returncode == 0 and not proc.stderr, proc)
+        report = json.loads(proc.stdout)
+        check_stats_counts(report)
+        expect(report["summary"]["duplicate_events"] == 65535, report)
+
+        # A single physical line larger than the address space must also be recoverable.
+        with path.open("wb") as stream:
+            for _ in range(65):
+                stream.write(b" " * (1024 * 1024))
+            stream.write(b"\n" + line)
+        proc = subprocess.run([sys.executable, SCRIPT, "stats", path, "--json"],
+                              preexec_fn=limit_memory, capture_output=True)
+        expect(proc.returncode == 1 and not proc.stderr, proc)
+        report = json.loads(proc.stdout)
+        check_stats_counts(report)
+        expect(report["summary"]["valid_events"] == 1 and report["summary"]["invalid_events"] == 1, report)
 
 
 def test_output_failures():
@@ -847,6 +868,282 @@ def test_triage_errors(path, risk):
     expect(json.loads(cli("triage", "-", "--json", stdin="\n"))["noise_reduction_pct"] == 0.0, "empty")
 
 
+def check_stats_counts(report):
+    summary, groups, cadence = report["summary"], report["breakdowns"], report["cadence"]
+    baseline = summary["baseline"]
+    total = summary["in_window_events"]
+    expect(summary["inputs"] == len(groups["by_input"]), summary)
+    for field in ("raw_events", "valid_events", "invalid_events"):
+        expect(summary[field] == sum(row[field] for row in groups["by_input"]), summary)
+    for row in [summary] + groups["by_input"]:
+        expect(row["raw_events"] == row["valid_events"] + row["invalid_events"], row)
+    expect(summary["invalid_events"] == len(report["invalid"]), summary)
+    expect(summary["valid_events"] == total + summary["filtered_out_by_window"], summary)
+    expect(total == baseline["interrupts"] + baseline["suppressed"], summary)
+    expect(baseline["interrupts"] == baseline["action_required"] + baseline["risk_alert"], summary)
+    for field, numerator in (("interruption_rate_pct", baseline["interrupts"]),
+                             ("noise_reduction_pct", baseline["suppressed"])):
+        expect(baseline[field] == (round(100 * numerator / total, 1) if total else 0.0), baseline)
+    for name in ("by_source", "by_task", "by_owner"):
+        rows = groups[name]
+        expect(sum(r["total"] for r in rows) == total, rows)
+        for field in ("interrupts", "suppressed"):
+            expect(sum(r[field] for r in rows) == baseline[field], rows)
+        if name != "by_owner":
+            expect(sum(r["duplicates"] for r in rows) == summary["duplicate_events"], rows)
+    for field in ("action_required", "risk_alert"):
+        expect(sum(r[field] for r in groups["by_source"]) == baseline[field], groups)
+    for name, count in (("by_kind", total), ("by_severity", total), ("by_gate", baseline["action_required"]),
+                        ("suppression_reasons", baseline["suppressed"])):
+        expect(sum(r["count"] for r in groups[name]) == count, groups)
+    reasons = {r["reason"]: r["count"] for r in groups["suppression_reasons"]}
+    for reason in ("duplicate", "superseded"):
+        expect(reasons.get(reason, 0) == summary[reason + "_events"], summary)
+    for name in ("by_day", "by_hour"):
+        expect(sum(r["total"] for r in cadence[name]) == total - cadence["unknown_timestamp_events"], cadence)
+    for field in ("interrupts", "suppressed"):
+        expect(sum(r[field] for r in cadence["by_day"]) == sum(r[field] for r in cadence["by_hour"]), cadence)
+    for rows in (groups["by_source"], groups["by_task"], groups["by_owner"], cadence["by_day"], cadence["by_hour"]):
+        for row in rows:
+            expect(row["total"] == row["interrupts"] + row["suppressed"], row)
+    impact = report["policy_impact"]
+    if impact:
+        avoided = impact["deferred"] + impact["snoozed"] + impact["policy_suppressed"]
+        expect(impact["baseline_interrupts"] == baseline["interrupts"] == impact["policy_interrupts"] + avoided, impact)
+        expect(impact["interrupts_avoided"] == avoided, impact)
+        expect(sum(r["count"] for r in impact["by_mute"]) == impact["snoozed"], impact)
+        expect(sum(r["count"] for r in impact["by_rule"]) <= baseline["interrupts"] - impact["snoozed"], impact)
+        expect(impact["noise_reduction_pct"] == (round(100 * (total - impact["policy_interrupts"]) / total, 1)
+                                                if total else 0.0), impact)
+        count = baseline["interrupts"]
+        expect(impact["interrupt_reduction_pct"] == (round(100 * avoided / count, 1) if count else 0.0), impact)
+
+
+def test_stats_streams(path, decision):
+    line = json.dumps(decision).encode()
+    path.write_bytes(b"bad\n" + line)
+    for alias in ("-", "/dev/stdin"):
+        with path.open("rb", buffering=0) as stream:
+            stream.seek(4)
+            proc = subprocess.run([sys.executable, SCRIPT, "stats", alias, "--json"], stdin=stream,
+                                  capture_output=True)
+        expect(proc.returncode == 0 and not proc.stderr, proc)
+        report = json.loads(proc.stdout)
+        check_stats_counts(report)
+        expect(report["summary"]["raw_events"] == 1, report)
+        proc = subprocess.run([sys.executable, SCRIPT, "stats", alias, "--policy", "/dev/stdin"],
+                              input=b"bad policy", capture_output=True)
+        expect(proc.returncode == 1 and not proc.stdout and b"cannot share stdin" in proc.stderr, proc)
+    path.write_bytes(line)
+    if os.name == "posix":
+        proc = subprocess.run([sys.executable, SCRIPT, "stats", path, "-", "--json"],
+                              preexec_fn=lambda: os.close(0), capture_output=True)
+        expect(proc.returncode == 1 and not proc.stderr, proc)
+        report = json.loads(proc.stdout)
+        check_stats_counts(report)
+        expect(report["errors"] == [dict(input="-", line=1, errors=["read"])]
+               and report["summary"]["baseline"]["interrupts"] == 1, report)
+
+    limit = 1024 * 1024
+    large = json.dumps(dict(decision, event_id="x" * limit)).encode()
+    path.write_bytes(b" " * (limit + 1) + b"\n{" + b"x" * (3 * limit) + b"\n" + large + b"\n"
+                     + line.ljust(limit) + b"\r\n" + line)
+    report = json.loads(cli("stats", path, "--json", code=1))
+    expect(report["invalid"] == [dict(input=str(path), line=i, errors=["line_too_long"]) for i in (1, 2, 3)]
+           and report["summary"]["valid_events"] == 2 and report["summary"]["duplicate_events"] == 1, report)
+
+
+def test_stats_revisions(path, decision, completion):
+    # Synthetic revisions, gates and calendar boundaries.
+    changed = dict(decision, source_revision=5, decision=dict(decision["decision"], gate_id="new"))
+    closed = dict(decision, dedupe_key="closed")
+    rows = [decision, changed, decision, closed, dict(completion, dedupe_key="closed")]
+    path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    report = json.loads(cli("stats", path, "--json"))
+    expect(report["breakdowns"]["by_gate"] == [dict(gate_id="new", count=1)]
+           and report["summary"]["superseded_events"] == 2 and report["summary"]["duplicate_events"] == 1, report)
+    for stamp, zone in (("9999-12-31T23:30:00Z", "+01"), ("0001-01-01T00:30:00Z", "-01")):
+        report = json.loads(cli("stats", "-", "--tz", zone, "--json", stdin=json.dumps(dict(decision, occurred_at=stamp))))
+        expect(report["cadence"]["unknown_timestamp_events"] == 1 and not report["cadence"]["by_hour"]
+               and not report["cadence"]["by_day"], report)
+
+
+def test_stats_escaping(path, decision):
+    value = 'synthetic "\\ total=999  interrupts=999'
+    row = dict(decision, source=value, owner=value, task_ref=value, decision=dict(decision["decision"], gate_id=value))
+    policy = path.with_suffix(".policy")
+    policy.write_text(json.dumps(dict(schema_version=1, policy_name=value,
+                                      rules=[dict(id=value, action="interrupt", source=value)],
+                                      mutes=[dict(id=value, dedupe_key="quiet")])), encoding="utf-8")
+    path = path.with_name("synthetic total=999  interrupts=999")
+    path.write_text(json.dumps(row) + "\n" + json.dumps(dict(row, dedupe_key="quiet")), encoding="utf-8")
+    out = cli("stats", path, "--policy", policy)
+    for field in ("source", "task_ref", "owner", "gate_id", "policy_name"):
+        expect(field + "=" + json.dumps(value) in out, out)
+    expect(out.count("- id=" + json.dumps(value)) == 2 and "input=" + json.dumps(str(path), ensure_ascii=False) in out, out)
+
+    controls = "".join(map(chr, [*range(128, 160), 0x61c, 0x200e, 0x200f, *range(0x2028, 0x202f),
+                                 *range(0x2066, 0x206a)]))
+    source = "合成" + controls + value
+    raw = cli("stats", "-", "--json", stdin=json.dumps(dict(decision, source=source)))
+    expect(not any(c in raw for c in controls) and json.loads(raw)["breakdowns"]["by_source"][0]["source"] == source, raw)
+
+
+def test_stats(path, decision, risk, completion):
+    # Synthetic deliveries and timestamps straddling midnight at +08:00.
+    first = "2030-01-01T15:00:00Z"
+    last = "2030-01-02T00:00:00+08:00"
+    ask = dict(decision, source="alpha", owner="one", task_ref="a", occurred_at=first)
+    alert = dict(risk, source="beta", owner="two", task_ref="b", occurred_at=last)
+    done = dict(completion, source="beta", owner="two", task_ref="b", occurred_at=last)
+    older = dict(ask, source_revision=2)
+    second = path.with_suffix(".jsonl")
+    path.write_text("\n".join(map(json.dumps, [older, ask, done])), encoding="utf-8")
+    second.write_text(json.dumps(alert), encoding="utf-8")
+    replay = dict(ask, source="beta", source_revision=4.0)
+    unknown = dict(done, kind="blocked", dedupe_key="unknown", occurred_at="unknown")
+    stdin = "\n" + json.dumps(replay) + "\n" + json.dumps(unknown)
+    args = ("stats", path, second, "-", "--tz", "+0800", "--top", "1")
+    raw = cli(*args, "--json", stdin=stdin)
+    expect(raw == cli(*args, "--format=json", stdin=stdin), "deterministic stats")
+    result = json.loads(raw)
+    summary = result["summary"]
+    expect(result["status"] == "ok" and result["policy_impact"] is None, "baseline only")
+    expect([summary[k] for k in ("inputs", "raw_events", "valid_events", "invalid_events",
+                                 "in_window_events", "unique_keys", "duplicate_events", "superseded_events")]
+           == [3, 6, 6, 0, 6, 4, 1, 1], summary)
+    expect(summary["baseline"] == dict(action_required=1, risk_alert=1, interrupts=2, suppressed=4,
+                                        noise_reduction_pct=66.7, interruption_rate_pct=33.3), summary)
+    groups = result["breakdowns"]
+    expect(groups["by_source"][0] == dict(source="beta", total=4, action_required=0, risk_alert=1,
+                                           interrupts=1, suppressed=3, duplicates=1, noise_rate_pct=75.0), groups)
+    expect([r["task_ref"] for r in groups["by_task"]] == ["a", "b"]
+           and groups["by_task"][0]["duplicates"] == 1, groups)
+    expect(groups["by_owner"][0] == dict(owner="one", total=3, interrupts=1, suppressed=2), groups)
+    expect(groups["by_gate"] == [dict(gate_id="publish_release", count=1)], groups)
+    expect(groups["by_kind"][0] == dict(kind="decision_required", count=3)
+           and [r["severity"] for r in groups["by_severity"]] == ["high", "medium", "low"], groups)
+    expect([r["reason"] for r in groups["suppression_reasons"]] ==
+           ["duplicate", "no_concrete_user_decision", "routine_completion", "superseded"], groups)
+    cadence = result["cadence"]
+    expect(cadence["timezone"] == "+08:00" and cadence["peak_interrupt_hours"] == [0, 23]
+           and cadence["unknown_timestamp_events"] == 1, cadence)
+    expect(cadence["by_day"] == [dict(date="2030-01-01", total=3, interrupts=1, suppressed=2),
+                                 dict(date="2030-01-02", total=2, interrupts=1, suppressed=1)], cadence)
+    expect(cadence["by_hour"] == [dict(hour=0, total=2, interrupts=1, suppressed=1),
+                                  dict(hour=23, total=3, interrupts=1, suppressed=2)], cadence)
+    pilot = result["pilot_readiness"]
+    expect(pilot["distinct_sources"] == dict(count=2, target=2, met=True)
+           and pilot["meaningful_events"] == dict(count=2, target=5, met=False)
+           and pilot["decision_events"]["count"] == 1 and "Phone" in pilot["decision_events"]["note"], pilot)
+    for fmt in ("text", "markdown"):
+        out = cli(*args, "--format", fmt, stdin=stdin)
+        if fmt == "markdown":
+            expect("## Baseline" in out and "| beta |" in out and "| alpha |" not in out
+                   and "| duplicate |" in out and "| superseded |" not in out and "| 00 |" in out, out)
+        else:
+            expect('source="beta"' in out and 'source="alpha"' not in out and 'reason="duplicate"' in out
+                   and 'reason="superseded"' not in out and "hour=00" in out and "hour=23" in out, out)
+
+    window = json.loads(cli(*args, "--since", first, "--until", last, "--json", stdin=stdin))["summary"]
+    expect(window["filtered_out_by_window"] == 1 and window["window"]["unknown_timestamp_events"] == 1
+           and window["window"]["earliest_occurred_at"] == "2030-01-01T15:00:00+00:00"
+           and window["window"]["latest_occurred_at"] == "2030-01-01T16:00:00+00:00", window)
+    rows = [ask, dict(ask, occurred_at=last), dict(done, dedupe_key=ask["dedupe_key"],
+                                                 occurred_at="2030-01-03")]
+    point = json.loads(cli("stats", "/dev/stdin", "--since", last, "--until", last, "--tz", "-05:00",
+                           "--json", stdin="\n".join(map(json.dumps, rows))))
+    expect(point["summary"]["baseline"]["interrupts"] == 1 and point["summary"]["duplicate_events"] == 0
+           and point["summary"]["filtered_out_by_window"] == 2
+           and point["cadence"]["peak_interrupt_hours"] == [11], "window before deduplication")
+    empty = json.loads(cli("stats", path, "--until", "2029-01-01", "--tz", "Z", "--json"))
+    expect(empty["summary"]["baseline"]["noise_reduction_pct"] == 0.0
+           and empty["cadence"]["timezone"] == "UTC" and not empty["cadence"]["peak_interrupt_hours"], empty)
+
+
+def test_stats_policy(path, risk):
+    # Synthetic policy and evaluation time.
+    now = "2030-01-01T00:00Z"
+    policy = path.with_suffix(".policy")
+    rows = [dict(risk, dedupe_key=str(i), severity="high" if i == 2 else "critical") for i in range(5)]
+    path.write_text("\n".join(map(json.dumps, rows + [rows[0]])), encoding="utf-8")
+    settings = dict(schema_version=1, policy_name="synthetic", max_interrupts=2,
+                    quiet_hours=dict(start="23:00", end="01:00"),
+                    mutes=[dict(id="expired", source=risk["source"], until=now), dict(id="same", dedupe_key="0")],
+                    rules=[dict(id="same", action="suppress", dedupe_key="1"),
+                           dict(id="route", action="interrupt", source=risk["source"])])
+    policy.write_text(json.dumps(settings), encoding="utf-8")
+    args = (path, "--policy", policy, "--now", now)
+
+    def snapshot():
+        return {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in path.parent.iterdir() if p.is_file()}
+
+    before = snapshot()
+    baseline = json.loads(cli("stats", *args, "--json"))
+    expect(baseline["policy_impact"]["policy_interrupts"] == 2, baseline)
+    report = json.loads(cli("stats", *args, "--max-interrupts", "1", "--json"))
+    expect(report["pilot_readiness"]["meaningful_events"] == dict(count=5, target=5, met=True), report)
+    impact = report["policy_impact"]
+    expect(impact == dict(policy_name="synthetic", evaluated_at="2030-01-01T00:00:00+00:00",
+                          baseline_interrupts=5, policy_interrupts=1, interrupts_avoided=4,
+                          interrupt_reduction_pct=80.0, deferred=2, snoozed=1, policy_suppressed=1,
+                          expired_mutes=1, noise_reduction_pct=83.3,
+                          by_rule=[dict(id="route", count=3), dict(id="same", count=1)],
+                          by_mute=[dict(id="same", count=1)]), impact)
+    expect(report["summary"] == baseline["summary"] and report["breakdowns"] == baseline["breakdowns"], report)
+    expect("Policy impact" in cli("stats", *args, "--format", "markdown"), "policy display")
+    expect(snapshot() == before, "stats modified files")
+    triage = json.loads(cli("triage", *args, "--max-interrupts", "1", "--json"))
+    expect(impact["noise_reduction_pct"] == triage["noise_reduction_pct"]
+           and impact["deferred"] == triage["counts"]["defer"], triage)
+
+    policy.write_text('{"schema_version":1}', encoding="utf-8")
+    impact = json.loads(cli("stats", *args, "--json"))["policy_impact"]
+    triage = json.loads(cli("triage", *args, "--json"))
+    expect(impact["policy_name"] == triage["policy"] == "default", impact)
+
+
+def test_stats_errors(path, decision):
+    missing = path.with_suffix(".missing")
+    path.write_bytes(b"\n{\n{}\n\xff\n" + json.dumps(decision).encode())
+    args = ("stats", path, missing, "-")
+    result = json.loads(cli(*args, "--json", code=1, stdin="[]"))
+    expect(result["status"] == "invalid" and result["summary"]["invalid_events"] == 4
+           and result["summary"]["baseline"]["interrupts"] == 1, result)
+    expect([(r["input"], r["line"]) for r in result["invalid"]] ==
+           [(str(path), 2), (str(path), 3), (str(path), 4), ("-", 1)], result)
+    expect(result["errors"] == [dict(input=str(path), line=4, errors=["utf8"]),
+                                dict(input=str(missing), line=1, errors=["read"])], result)
+    expect(result["breakdowns"]["by_input"][0] == dict(input=str(path), raw_events=4, valid_events=1,
+                                                        invalid_events=3), result)
+    text = cli(*args, code=1, stdin="")
+    expect("line=4 utf8" in text and "line=1 read" in text, text)
+    unsafe = "\x1b[31m[x](url)\n# <tag>|"
+    row = dict(decision, source=unsafe, task_ref=unsafe, owner=unsafe, decision=dict(decision["decision"], gate_id=unsafe))
+    for fmt in ("text", "markdown"):
+        out = cli("stats", "-", "--format", fmt, stdin=json.dumps(row))
+        expect("\x1b" not in out and "31m" not in out and "\n# <tag>" not in out, out)
+        if fmt == "markdown":
+            expect(r"\[x\]\(url\)" in out and "<tag>" not in out and r"\|" in out, out)
+    for flag, value in (("--now", "2030-01-01"), ("--max-interrupts", "1")):
+        proc = subprocess.run([sys.executable, SCRIPT, "stats", path, flag, value], capture_output=True)
+        expect(proc.returncode == 1 and not proc.stdout and b"require --policy" in proc.stderr, proc)
+    expect_error("stats")
+    expect_error("stats", "-", "/dev/stdin")
+    for flags in (("--now", "bad"), ("--since", "2030-02-29"), ("--until", "bad"),
+                  ("--since", "2030-02-01", "--until", "2030-01-01"), ("--policy", missing),
+                  ("--json", "--format", "text"), ("--format", "markdown", "--format", "json")):
+        expect_error("stats", path, *flags)
+    for zone in ("+24", "+00:60", "-2500", "utc", "Z\n", "+1"):
+        expect_error("stats", path, "--tz", zone)
+    for option in ("--max-interrupts", "--top"):
+        for value in ("0", "-1", "true", "1.1"):
+            expect_error("stats", path, option, value)
+    policy = path.with_suffix(".policy")
+    policy.write_text('{"schema_version":1,"max_interrupts":true}', encoding="utf-8")
+    expect_error("stats", path, "--policy", policy)
+
+
 def main():
     decision = load("decision-required.json")
     waiting = load("internal-waiting.json")
@@ -885,6 +1182,12 @@ def main():
         test_diff_boundaries(path, decision)
         test_triage(path, decision, risk, completion)
         test_triage_errors(path, risk)
+        test_stats(path, decision, risk, completion)
+        test_stats_policy(path, risk)
+        test_stats_errors(path, decision)
+        test_stats_streams(path, decision)
+        test_stats_revisions(path, decision, completion)
+        test_stats_escaping(path, decision)
 
     print("ATTENTION_INBOX_TEST_OK")
 
