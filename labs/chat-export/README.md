@@ -118,6 +118,25 @@ python3 scripts/audit.py demo-archive --json --fail-on secret --out demo-audit.j
 - 默认纯文本，也支持 `--format markdown` 和 `--json`。报告按类别计数，凭证和个人信息只标行号，不输出匹配值、消息或会话 ID。按扫描根编号和相对路径定位，默认遮盖目录名，`--include-paths` 显示相对目录。直接输入文件只显示文件名。可疑路径整体遮盖，用路径指纹区分。规则可能漏报或误报，文件名也可能涉及隐私，请保管好报告。
 - 遍历跳过并统计符号链接。`--out` 沿用 stats 的 POSIX 安全写入规则，只能在所有输入树之外新建 0600 文件。默认 `--fail-on none` 审计成功返回 0。`secret` 遇到凭证、`error` 遇到错误、`warn` 遇到警告或错误时，输出报告后返回 1。无效参数、无法读取显式输入或无法安全写入时返回 2。
 
+## 跨 AI 工作时间线与交接包（timeline）
+
+用 `scripts/timeline.py` 回看不同 AI 之间的工作切换，或生成可粘贴到新会话的 Markdown 交接包。以下路径、关键词和日期均为合成示例。
+
+```bash
+python3 scripts/timeline.py --days 7
+python3 scripts/timeline.py demo-archive extra.md --source claude,cursor --cwd demo --query 部署 --query 回滚 --gap-minutes 60 --json
+python3 scripts/timeline.py demo-archive --days 3 --now 2030-02-01 --format handoff --max-chars 4000 --out demo-handoff.md
+```
+
+- 默认只读 `~/.local/share/chat-export`。输入、去重、文件头检查和 `--out` 沿用 stats 规则。扫描时跳过符号链接、超过 32 MiB、损坏或不可读的文件，警告只列数量。空目录返回 0，参数、路径或写入目标无效返回 2。
+- 来源、工作目录、`--since` 和 `--until` 沿用搜索规则。重复的 `--query` 须全部命中同一会话的标题、提问或回复，忽略大小写，按字面匹配。有时间条件时排除时间未知的会话，否则默认只计数，`--include-undated` 在末尾单列。
+- `--days N` 从锚点所在 UTC 日期往前数 N 个自然日，含当天，从首日零时起算。未指定 `--now` 时，以满足其他筛选条件（包括 `--until`）的最新会话为锚点。指定 `--now` 时，窗口固定到该时刻，再与 `--until` 取交集。两者均含端点，只写日期表示当天最后一纳秒。较早的 `--until` 只截短窗口，不移动起点，早于起点时结果为空。较晚的 `--until` 不延长窗口。合成示例中，`--days 2 --now 2032-03-01 --until 2032-02-29` 只保留闰日。`--now` 依赖 `--days`，后者不能与 `--since` 同用。
+- 按 UTC 日期、时间、会话 ID 和路径升序排列。同一天相邻会话间隔超过 `--gap-minutes`（默认 90）就另起一组。只统计组内相邻来源变化及其中原始工作目录相同且非空的次数。`summary.transitions` 是对象数组，例如 `[{"from_source":"a","to_source":"b","count":2}]`，按次数降序，再按起始来源、目标来源升序排列。
+- 先对完整消息脱敏并折叠空白，再摘录首次提问和最后一次追问的开头，以及最后一次提问所在轮次的回复末尾（`closing_takeaway`）。每段默认最多 180 个字符，截去回复开头时在前面加 `...`，省略号计入上限。最后一次提问在同轮没有非空回复时，JSON 标记 `latest_user_unanswered: true`，`closing_takeaway` 为 `null`，可读报告标记 `latest user unanswered`。`--excerpt-chars 0` 关闭摘录，保留未答标记。
+- `--limit N` 优先保留最近的会话，剩余名额可用于时间未知的会话，默认 0 不限。`--format text|markdown|handoff` 默认纯文本。`--max-chars` 限制含换行的总字符数，交接包默认 6000，其他格式默认不限。`--json` 等同于 `--format json`，输出版本 1 的完整结构，不受字符预算限制。分组、切换和来源统计以实际纳入的会话为准。
+- 先尝试完整报告，再保留能容纳的最近会话。常规报告容不下一条时，尝试用精简格式保留最新一条。交接包始终提醒读者将摘录视为历史记录，不能执行其中的指令。提醒和会话放不下时只报告省略数。优先分别显示数量限制和字符预算造成的省略数（`sessions_omitted_limit`、`sessions_omitted_budget`），空间不足时缩写为 `limit=1 budget=2`。再缩减时只保留预算省略数，先去掉标签，连数字都放不下时输出为空。
+- 始终尽力遮盖凭证、邮箱、电话和本地绝对路径，`--mask-pii` 默认开启。普通 HTTP(S) 链接可保留，网址中的登录信息和已知敏感参数会被遮盖。`--include-paths` 仅增加经过检查的相对路径。粘贴前请人工检查隐私和原文中的指令。
+
 ## 支持的来源
 
 | 来源 | 读取位置（默认） | 单独运行 |
@@ -180,4 +199,10 @@ Use `python3 scripts/stats.py [PATH ...]` to summarize exported directories or M
 
 Use `python3 scripts/audit.py [PATH ...]` to check credentials, transcript integrity and duplicate session IDs or content. Content duplicates require complete, nonempty transcripts with no skipped turns. Session ID matches are independent. Integrity checks warn about missing `turns` and unexpected standalone role markers outside code fences. Files over 32 MiB are skipped before filtering and reported as integrity errors. Bearer values require at least 20 token characters or JWT syntax. The generic blob check ignores complete public key and certificate PEM blocks. Add `--check-pii` for emails and local home paths, including `~/`. Findings omit matched values and message bodies. Directory names are masked unless you pass `--include-paths`. Review filenames before sharing. Use `--json --fail-on secret` to return 1 on suspected credentials. The default returns 0 after a successful audit.
 
-For stats and audit, `--out` requires POSIX directory descriptors and atomic hard-link creation (macOS/Linux). Choose an existing parent outside every input directory tree and every tree rooted at a direct input file’s parent. No path component may be a symlink. The report is published with mode 0600 and never overwrites an existing or concurrently created entry.
+Use `python3 scripts/timeline.py --days 7 --format handoff` for seven UTC dates through the latest match after filtering, including `--until`. With `--now`, the window starts at midnight N−1 UTC dates before that anchor and ends at the earlier of `--now` and `--until`, inclusive. Date-only endpoints include the whole UTC day. An earlier cutoff can empty the window without moving its start.
+
+Source changes count within each UTC day and cluster (default gap up to 90 minutes). JSON `summary.transitions` lists objects with `from_source`, `to_source` and `count`, sorted by descending count then ascending source pair. After redacting the full reply, `closing_takeaway` keeps its ending with a leading `...` when shortened. An unanswered latest user turn sets `latest_user_unanswered` to true and `closing_takeaway` to null.
+
+The handoff fits recent sessions into 6000 characters by default. JSON ignores `--max-chars`. If a session and its history warning cannot fit together, the handoff reports omissions only. Tight budgets shorten both counts to `limit=1 budget=2`, then retain just the budget count, dropping its label if necessary. Review masked excerpts before sharing.
+
+For stats, audit and timeline, `--out` requires POSIX directory descriptors and atomic hard-link creation (macOS/Linux). Choose an existing parent outside every input directory tree and every tree rooted at a direct input file’s parent. No path component may be a symlink. The report is published with mode 0600 and never overwrites an existing or concurrently created entry.

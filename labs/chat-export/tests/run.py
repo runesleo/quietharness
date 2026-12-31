@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
 """Synthetic-fixture tests for the chat exporters. Python 3 stdlib only; never reads your real chats."""
+import sys
+
+sys.dont_write_bytecode = True
+
 import base64
 import contextlib
 import io
@@ -7,7 +11,6 @@ import json
 import os
 import sqlite3
 import subprocess
-import sys
 import tempfile
 from collections import Counter
 from pathlib import Path
@@ -23,6 +26,7 @@ import search  # noqa: E402
 from test_audit import test_audit  # noqa: E402
 from test_dossier import test_cleaner, test_dossier  # noqa: E402
 from test_stats import test_stats  # noqa: E402
+from test_timeline import test_timeline  # noqa: E402
 
 KEY = "sk-" + "a" * 30
 
@@ -211,7 +215,7 @@ def test_export_all(tmp):
     ])
 
     def invoke(*args, code=0):
-        proc = subprocess.run([sys.executable, str(script), *args], cwd=tmp,
+        proc = subprocess.run([sys.executable, "-B", str(script), *args], cwd=tmp,
                               env=dict(os.environ, HOME=str(home)), capture_output=True, text=True)
         expect(proc.returncode == code, f"{args}: exit {proc.returncode}, {proc.stderr}")
         return proc
@@ -288,7 +292,7 @@ def test_export_all(tmp):
 
 
 def invoke_search(home, *args, code=0):
-    proc = subprocess.run([sys.executable, search.__file__, *args], cwd=home,
+    proc = subprocess.run([sys.executable, "-B", search.__file__, *args], cwd=home,
                           env=dict(os.environ, HOME=str(home)), capture_output=True, text=True)
     expect(proc.returncode == code, f"{args}: exit {proc.returncode}, {proc.stderr}")
     if code:
@@ -315,7 +319,7 @@ def test_search_roundtrip(home):
     db.close()
     make_grok(home / export_grok.BLOB_DIR.relative_to(Path.home()))
     script = Path(search.__file__).with_name("export_all.py")
-    subprocess.run([sys.executable, str(script)], cwd=home, env=dict(os.environ, HOME=str(home)),
+    subprocess.run([sys.executable, "-B", str(script)], cwd=home, env=dict(os.environ, HOME=str(home)),
                    check=True, stdout=subprocess.PIPE)
     report = json.loads(invoke_search(home, "--json"))
     root = home / ".local/share/chat-export"
@@ -510,10 +514,11 @@ def test_search(home):
 
 
 def main():
+    expect(sys.dont_write_bytecode, "test runner must disable bytecode writes")
     for test in (test_redaction, test_claude, test_codex_rollout_keeps_final_answer, test_codex_thread_history,
                  test_cursor_app, test_grok, test_export_all, test_search_roundtrip, test_search,
                  test_search_turns, test_search_dates, test_search_entries, test_search_output,
-                 test_cleaner, test_dossier, test_stats, test_audit):
+                 test_cleaner, test_dossier, test_stats, test_audit, test_timeline):
         with tempfile.TemporaryDirectory() as tmp:
             test(Path(tmp).resolve())
     print("CHAT_EXPORT_TEST_OK")
