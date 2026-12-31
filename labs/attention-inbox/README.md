@@ -98,6 +98,31 @@ SLA 默认 24 小时。`--sla-hours` 统一设置，`--sla-hours-by-severity` �
 
 默认输出文本。`--format markdown` 转义事件字段中的 Markdown 和 HTML 标记。`--json` 等同于 `--format json`，即使重复指定 `--format` 也不能与其他格式混用。JSON 包含 `status`、`now`、`counts`、各组列表、带输入名和从 1 开始行号的 `invalid`，以及文件读取或编码错误 `errors`。输入有误时报告仅反映已读取的有效记录，退出码为 1，请先修复输入再判断变化。参数错误也返回 1。输入有效时默认返回 0，指定的 `--fail-on-new` 或 `--fail-on-overdue` 条件命中时，输出完整报告后返回 1。
 
+## 用 `triage` 汇总多路提醒
+
+在 `labs/attention-inbox` 下运行。示例中的任务、来源和时间均为合成数据。命令只读，`channel` 仅在报告中标注建议渠道，不发送通知，也不回写任务。
+
+```bash
+python3 scripts/inbox.py triage fixtures/events.jsonl examples/adapter-output.jsonl \
+  --policy examples/policy.example.json --now 2030-01-02T00:00:00Z
+python3 scripts/inbox.py triage fixtures/events.jsonl - --format markdown \
+  --include-suppressed --max-interrupts 1 < examples/adapter-output.jsonl
+python3 scripts/inbox.py triage fixtures/events.jsonl --json --fail-on-interrupt
+```
+
+按参数顺序逐行读取一个或多个 JSONL 文件，忽略空行，最多用一次 `-` 读取标准输入。所有输入共用一份去重记录。同一 `dedupe_key` 和 `source_revision` 首次有效的投递生效，重复投递记为 `duplicate`。与 `diff` 一样，请将新版本放在旧版本之后。新版本会取代该键之前的提醒（`superseded`），即使之后重放旧版本也不会恢复提醒。最新分类为 `SUPPRESS` 的键不再活跃。
+
+不传策略时，所有活跃提醒都进入 `interrupt`。可从[合成策略](examples/policy.example.json)开始修改，字段见[策略契约](schema/inbox-policy.schema.json)。最小策略为 `{"schema_version": 1}`。每条静音或路由规则至少指定一个匹配条件，所有条件须同时满足。各列表内的 `id` 必须唯一。策略中任意层级的 JSON 对象都不能有重复键。处理顺序如下。
+
+1. `mutes` 取首条匹配的有效静音，放入 `muted`。`max_severity` 包含指定级别。省略 `until` 表示长期有效，到达或超过该时刻时跳过并列入 `expired_mutes`。`until` 和 `--now` 沿用上文的时间格式，默认按当前 UTC 时间评估。
+2. `rules` 取首条匹配的规则。`min_severity` 包含指定级别，`task_ref_prefix` 按前缀匹配，其他字段按值匹配。`suppress` 进入 `suppressed`，`defer` 进入延后列表，`interrupt` 和未匹配项继续检查静默时段。
+3. `quiet_hours` 从 `start` 起生效，到 `end` 即结束。两者用不同的 `HH:MM`，支持跨午夜。`timezone` 默认为 UTC，也可用 `Z` 或固定偏移 `±HH:MM`、`±HHMM`、`±HH`。时段内仅放行 `allow_severities`（默认仅 `critical`）或 `allow_kinds`（默认空）命中的提醒，其余延后。
+4. 先排待决策，再排风险。各类按严重程度降序、发生时间升序（未知排最后）、键和事件 ID 升序排列。`max_interrupts` 限制立即提醒数，默认不限，命令行 `--max-interrupts` 可覆盖，均须为正整数。超额项延后并标记 `interruption_budget_exceeded`。
+
+默认文本和 `--format markdown` 仅在加上 `--include-suppressed` 时展开静默明细。`--json` 等同于 `--format json`，始终包含四个分组、过期静音、按输入统计的 `by_input` 和按事件来源统计的 `by_source`。`raw_events` 统计读到的非空行，`active_keys` 统计策略处理前仍需关注的键。每条有效记录只计入一个分组，重复、被替代和常规静默的记录都计入 `suppressed`。降噪率为有效记录中未进入 `interrupt` 的百分比，无有效记录时为 0.0%。
+
+参数或策略无效时退出码为 1。输入有误时保留有效结果，在 `invalid` 中标明输入和从 1 开始的行号，遇到无效 UTF-8 行时继续处理同一输入的后续行。读取或编码错误另列在 `errors`，退出码为 1。输入有效时默认返回 0。指定 `--fail-on-interrupt` 且最终仍有立即提醒时，打印完整报告后返回 1。
+
 ## Built-in adapters with `adapt`
 
 `adapt` reads an existing checklist or OPC task artifact and emits schema-valid `AttentionEvent` JSONL to stdout, ready to pipe into `batch` or `digest`. Use `set -o pipefail` in Bash so upstream adapter errors are not masked by the downstream reader.
