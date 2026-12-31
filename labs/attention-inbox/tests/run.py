@@ -274,6 +274,10 @@ def test_output_failures():
                               stdout=pipe, stderr=subprocess.PIPE)
         expect(proc.returncode == 141 and not proc.stderr, f"diff broken pipe: {proc}")
 
+        proc = subprocess.run([sys.executable, SCRIPT, "explain", args[-1]],
+                              stdout=pipe, stderr=subprocess.PIPE)
+        expect(proc.returncode == 141 and not proc.stderr, f"explain broken pipe: {proc}")
+
         for command in ("check", "render", "batch"):
             proc = subprocess.run([sys.executable, SCRIPT, command, ROOT / "fixtures"],
                                   stdout=pipe, stderr=subprocess.PIPE)
@@ -1452,6 +1456,314 @@ def test_decision_memory(path, event):
            and json.loads(proc.stdout)["resolved"][0]["duplicate_count"] == 65 * 128 - 1, proc)
 
 
+def test_policy_audit(path, decision, risk):
+    # All policies, events, tasks and timestamps are synthetic.
+    args = ("explain", "--policy", path, "--now", "2030-01-01", "--json")
+
+    def audit(*flags, code=0, **policy):
+        path.write_text(json.dumps(dict(schema_version=1, **policy)), encoding="utf-8")
+        before = path.read_bytes()
+        report = json.loads(cli(*args, *flags, code=code))
+        expect(path.read_bytes() == before and not report["events"], report)
+        return report
+
+    soon = dict(id="short", source="test", until="2030-01-01T00:30Z")
+    mutes = [dict(soon, id="expired", until="2030-01-01"), soon,
+             dict(soon, id="long", until="2030-01-03"), dict(id="forever", source="test"),
+             dict(id="covered", source="test", max_severity="low"),
+             dict(id="bad", task_ref="x", task_ref_prefix="y")]
+    report = audit("--fail-on-findings", mutes=mutes, code=1,
+                   quiet_hours=dict(start="23:00", end="08:00", timezone="-01"))
+    expect(report["quiet_hours"] == dict(configured=True, active=True, timezone="-01", local_clock="23:00",
+                                         allow_severities=["critical"], allow_kinds=[]), report)
+    expect([(f["code"], f["target_id"], f.get("shadowed_by")) for f in report["findings"]] == [
+        ("expired_mute", "expired", None), ("expiring_mute", "short", None),
+        ("redundant_mute", "covered", "forever"), ("unsatisfiable_mute", "bad", None)], report)
+    info = audit("--warn-expiring-hours", ".5", "--fail-on-findings", mutes=[soon, dict(soon, id="same")])
+    expect([f["severity"] for f in info["findings"]] == ["info"] * 3, info)
+    equal = dict(soon, id="equal", until="2030-01-01T08:30+08:00")
+    later = dict(soon, id="later", until="2030-01-01T00:30:01Z")
+    findings = audit("--warn-expiring-hours", "5e-1", mutes=[soon, equal, later])["findings"]
+    expect([(f["code"], f["target_id"]) for f in findings] ==
+           [("expiring_mute", "short"), ("expiring_mute", "equal"), ("redundant_mute", "equal")], findings)
+    for hours in ("0", ".49999999999999999999999999999999"):
+        expect(not audit("--warn-expiring-hours", hours, mutes=[soon])["findings"], hours)
+    expect(not audit("--fail-on-findings")["quiet_hours"]["configured"], "empty policy")
+
+    def rule(name, **fields):
+        return dict(id=name, action="defer", **fields)
+
+    rules = [rule("severity", severity="medium", min_severity="high"),
+             rule("kind", outcome="RISK_ALERT", kind="info"),
+             rule("low-risk", outcome="RISK_ALERT", severity="low"),
+             rule("prefix", task_ref="abc", task_ref_prefix="z"),
+             rule("first", owner="test", min_severity="high", task_ref_prefix="syn"),
+             rule("exact", owner="test", min_severity="high", task_ref_prefix="syn"),
+             rule("nested", owner="test", severity="critical", task_ref_prefix="synthetic"),
+             rule("task", owner="test", outcome="RISK_ALERT", task_ref="synthetic"),
+             rule("partial", owner="test", task_ref="synthetic"),
+             rule("different", owner="other", severity="high", task_ref="synthetic"),
+             rule("critical", source="test", severity="critical"),
+             rule("upper", source="test", min_severity="critical"),
+             rule("specific", gate_id="a", dedupe_key="b", task_ref="x"),
+             rule("broader", gate_id="a", dedupe_key="b", task_ref_prefix="x")]
+    report = audit("--fail-on-findings", code=1, rules=rules)
+    expect([f["target_id"] for f in report["findings"] if f["code"] == "unsatisfiable_rule"]
+           == ["severity", "kind", "low-risk", "prefix"], report)
+    expect([(f["target_id"], f["shadowed_by"]) for f in report["findings"] if f["code"] == "shadowed_rule"]
+           == [("exact", "first"), ("nested", "first"), ("task", "first"), ("upper", "critical")], report)
+
+    # classify checks concrete decisions before kind. Risks can retain a gate on an incomplete decision.
+    rules = [rule("risk-gate", outcome="RISK_ALERT", gate_id="test")]
+    rows = [dict(risk, decision=dict(required=False, gate_id="test"))]
+    for kind in ("completion", "info", "risk_alert"):
+        rules.append(rule(kind, outcome="ACTION_REQUIRED", kind=kind))
+        rows.append(dict(decision, kind=kind, dedupe_key=kind))
+    expect(not audit("--fail-on-findings", rules=rules)["findings"], "reachable predicates")
+    report = json.loads(cli(*args, "-", stdin=json_lines(*rows)))
+    expect([r["hit_count"] for r in report["rules"]] == [1] * 4, report)
+
+
+def test_explain(path, decision, risk, completion):
+    # Synthetic cross-file deliveries and policy clock.
+    old = dict(decision, event_id="old", source_revision=1)
+    replay = dict(old, event_id="replay")
+    path.write_text(json_lines(old, completion), encoding="utf-8")
+    policy = path.with_suffix(".policy")
+    quiet = dict(start="22:00", end="08:00", allow_kinds=["failure"])
+    mutes = [dict(id="expired", source="test", until="2030-01-01"),
+             dict(id="mute", source="test"), dict(id="later", source="test")]
+    rules = [dict(id="first", action="interrupt", channel="phone", gate_id="publish_release"),
+             dict(id="second", action="defer", kind="decision_required"),
+             dict(id="hide", action="suppress", dedupe_key="hidden")]
+    policy.write_text(json.dumps(dict(schema_version=1, rules=rules, mutes=mutes, quiet_hours=quiet,
+                                      max_interrupts=3)), encoding="utf-8")
+    rows = json_lines(replay, decision, dict(risk, source="test", dedupe_key="mute"),
+                      dict(risk, severity="critical", dedupe_key="critical"),
+                      dict(risk, kind="failure", dedupe_key="failure"),
+                      dict(risk, dedupe_key="hidden"), old)
+    flags = (path, "-", "--policy", policy, "--now", "2030-01-01", "--max-interrupts", "1", "--json")
+    report = json.loads(cli("explain", *flags, stdin=rows))
+    triage = json.loads(cli("triage", *flags, stdin=rows))
+    events = report["events"]
+    expect([e["stream"]["state"] for e in events] ==
+           ["superseded", "suppressed_base", "duplicate"] + ["active"] * 5 + ["duplicate"], events)
+    expect(events[0]["stream"]["superseded_by"] == dict(input="-", line=2, event_id=decision["event_id"])
+           and events[2]["stream"]["duplicate_of"] == dict(input=str(path), line=1, event_id="old")
+           and events[-1]["stream"]["duplicate_of"] == events[2]["stream"]["duplicate_of"], events)
+    expect(events[1]["base"]["reason"] == "routine_completion" and "policy" not in events[1]
+           and events[2]["base"]["outcome"] == "ACTION_REQUIRED", events)
+    for event in events:
+        ident = event["identity"]
+        bucket, item = next((bucket, row) for bucket in mod.BUCKETS for row in triage[bucket]
+                            if (row["input"], row["line"]) == (ident["input"], ident["line"]))
+        verdict = "suppress" if bucket in ("muted", "suppressed") else bucket
+        expect(event["final"]["verdict"] == verdict, event)
+        if "policy" in event:
+            expect(event["policy"]["reason"] == item["reason"] and event["policy"]["bucket"] == verdict, event)
+    ask, muted, critical, failure, hidden = [e["policy"] for e in events[3:8]]
+    expect(ask["matched_rule"]["id"] == "first" and ask["other_matching_rules"] == ["second"]
+           and ask["quiet_hours"]["applied"] and ask["channel"] == "phone", ask)
+    expect(muted["matched_mute"]["id"] == "mute" and muted["skipped_expired_mutes"] == ["expired"]
+           and not muted["quiet_hours"]["applied"] and not hidden["quiet_hours"]["applied"], muted)
+    expect(critical["quiet_hours"]["exempt_reason"] == "allow_severities"
+           and failure["quiet_hours"]["exempt_reason"] == "allow_kinds"
+           and critical["interrupt_budget"]["rank"] == 1
+           and failure["interrupt_budget"] == dict(rank=2, limit=1, overflow_deferred=True), failure)
+    for group in ("rules", "mutes"):
+        expect([r["shadowed_hit_count"] for r in report[group]] ==
+               ([0, 1, 0] if group == "rules" else [0, 0, 1]), report)
+    filtered = json.loads(cli("explain", *flags, "--only-changed", "--task-ref", risk["task_ref"],
+                              "--dedupe-key", "critical", "--dedupe-key", "failure",
+                              "--event-id", risk["event_id"], stdin=rows))
+    expect(filtered["events"] == [events[6]] and filtered["rules"] == report["rules"], filtered)
+    expect(json.loads(cli("explain", *flags, "--event-id", "old", stdin=rows))["events"]
+           == [events[0], events[-1]], "history filter")
+
+
+def test_explain_decisions(path, event, risk):
+    record = synthetic_decision(event, "--actor", "synthetic-reviewer")
+    path.write_text(json_lines(event, risk), encoding="utf-8")
+    before = path.read_bytes()
+    args = (path, "--decisions", "-", "--json")
+    other = dict(record, decision_id="other", action="approve_publish")
+    stale = dict(record, source_revision="4")
+    for records, status, group in (([], "pending", "pending"), ([record, record], "decided", "resolved"),
+                                   ([record, other], "conflict", "conflicted"), ([stale], "stale", "pending")):
+        rows = json_lines(*records)
+        compare = json.loads(cli("reconcile", *args, stdin=rows))
+        ask, alert = json.loads(cli("explain", *args, stdin=rows))["events"]
+        expect(compare[group][0]["event_id"] == ask["identity"]["event_id"]
+               and ask["decision"]["status"] == ask["final"]["verdict"] == status
+               and alert["decision"]["status"] == "not_applicable", ask)
+        if status == "stale":
+            expect(ask["decision"]["issues"][0]["reason"] == "revision_mismatch", ask)
+        if status == "decided":
+            expect(ask["decision"]["actors"] == ["synthetic-reviewer"]
+                   and ask["decision"]["decision_ids"] == compare[group][0]["decision_ids"], ask)
+        if status == "conflict":
+            expect(ask["decision"]["actions"] == ["hold", "approve_publish"], ask)
+        changed = json.loads(cli("explain", *args, "--only-changed", stdin=rows))
+        expect(changed["events"] == ([ask] if records else []), changed)
+    policy = path.with_suffix(".policy")
+    policy.write_text(json.dumps(dict(schema_version=1, rules=[
+        dict(id="later", action="defer", outcome="ACTION_REQUIRED", reason="quiet_hours")])), encoding="utf-8")
+    saved = path.with_suffix(".decisions")
+    saved.write_text(json_lines(record), encoding="utf-8")
+    combined = json.loads(cli("explain", *args, "--decisions", saved, "--policy", policy,
+                              stdin=json_lines(dict(record, decision_id="rejected", action="unknown"))))
+    ask = combined["events"][0]
+    expect(ask["final"]["verdict"] == "decided" and ask["policy"]["bucket"] == "defer"
+           and not ask["policy"]["quiet_hours"]["applied"]
+           and ask["decision"]["issues"][0]["reason"] == "disallowed_action", ask)
+    expect(saved.read_text(encoding="utf-8") == json_lines(record), "explain changed decisions")
+    expect(path.read_bytes() == before, "explain changed events")
+    path.write_text(json_lines(event, dict(event, source_revision="4")), encoding="utf-8")
+    typed = json.loads(cli("explain", *args, stdin=json_lines(record)))["events"]
+    expect(typed[0]["stream"]["state"] == "superseded" and typed[1]["decision"]["status"] == "stale", typed)
+
+
+def test_explain_orphans(path, event, completion, risk):
+    # Synthetic revisions arrive across files. Replays must not reopen a closed key.
+    key = event["dedupe_key"]
+    first = dict(completion, dedupe_key=key, source_revision=1)
+    last = dict(first, event_id="closed", source_revision=5)
+    path.write_text(json_lines(first, event), encoding="utf-8")
+    second = path.with_suffix(".next")
+    second.write_text(json_lines(last, first, event, risk), encoding="utf-8")
+    record = synthetic_decision(event)
+    missing = dict(record, decision_id="missing", event_id="absent", dedupe_key="unknown",
+                   task_ref="other", note="omit-me")
+    alert = dict(record, decision_id="risk", dedupe_key=risk["dedupe_key"])
+    rows = json_lines(record, missing, alert)
+    args = (path, second, "--decisions", "-")
+
+    def explain(*flags):
+        return json.loads(cli("explain", *args, "--json", *flags, stdin=rows))
+
+    report = explain()
+    expected = json.loads(cli("reconcile", *args, "--json", stdin=rows))["orphaned_decisions"]
+    orphans = report["orphaned_decisions"]
+    expect([(r["decision_id"], r["reason"]) for r in orphans] ==
+           [(r["decision_id"], r["reason"]) for r in expected] and len(orphans) == 3, report)
+    events = report["events"]
+    expect([e["stream"]["state"] for e in events] ==
+           ["suppressed_base", "superseded", "suppressed_base", "duplicate", "duplicate", "active"], events)
+    expect([e["stream"]["duplicate_of"]["line"] for e in events[3:5]] == [1, 2], events)
+    expect([i for i, e in enumerate(events) if "decision" in e] == [2, 5], events)
+    for i in (2, 5):
+        expect(events[i]["decision"]["issues"][0]["reason"] == "not_action_required", events[i])
+    expect(events[2]["final"]["verdict"] == "suppress" and "omit-me" not in str(report), report)
+    for field in ("event_id", "task_ref", "dedupe_key"):
+        result = explain("--" + field.replace("_", "-"), missing[field])
+        expect(not result["events"] and [r["decision_id"] for r in result["orphaned_decisions"]]
+               == ["missing"], result)
+    filtered = explain("--event-id", "closed", "--dedupe-key", key)
+    expect(filtered["events"] == [events[2]] and not filtered["orphaned_decisions"], filtered)
+    expect(not explain("--task-ref", "other", "--dedupe-key", key)["orphaned_decisions"], report)
+    for fmt in ("text", "markdown"):
+        output = cli("explain", *args, "--format", fmt, stdin=rows).replace("\\_", "_")
+        expect("orphaned_decisions" in output and "unknown_dedupe_key" in output
+               and "not_action_required" in output and "omit-me" not in output, output)
+
+
+def test_explain_records(path, event):
+    event = dict(event, source_revision=1, source='a owner=other | "x"')
+    path.write_text(json_lines(event), encoding="utf-8")
+    one = dict(synthetic_decision(event), actor="first", decision_id="a", note="omit-me")
+    two = dict(one, actor="second", decision_id="b", decided_at="2030-01-02")
+    args = ("explain", path, "--decisions", "-")
+
+    def trace(*records):
+        result = json.loads(cli(*args, "--json", stdin=json_lines(*records)))
+        return result["events"][0]
+
+    ask = trace(two, one, one)
+    route = ask["policy"]
+    expect(route["bucket"] == "interrupt" and route["interrupt_budget"]["rank"] == 1
+           and route["reason"] == "concrete_decision" and route["channel"] is None
+           and not ask["final"]["changed_by_policy"] and ask["final"]["verdict"] == "decided", ask)
+    decision = ask["decision"]
+    expect(decision["actors"] == ["second", "first"] and decision["decided_at"] == two["decided_at"]
+           and decision["duplicate_count"] == 1 and decision["records"][1]["duplicate_count"] == 1, decision)
+    conflict = trace(one, dict(two, action="approve_publish"))["decision"]
+    expect(conflict["status"] == "conflict" and "omit-me" not in str(conflict)
+           and [(r["decision_id"], r["actor"], r["action"], r["decided_at"], r["source_revision"], r["status"])
+                for r in conflict["records"]] == [("a", "first", "hold", one["decided_at"], 1, "valid"),
+                                                  ("b", "second", "approve_publish", two["decided_at"], 1, "valid")],
+           conflict)
+    stale = dict(one, source_revision="1")
+    bad = dict(two, action="unknown")
+    for records in ((stale, bad), (bad, stale)):
+        mixed = trace(*records)
+        expect(mixed["final"]["verdict"] == mixed["decision"]["status"] == "pending"
+               and {r["reason"] for r in mixed["decision"]["issues"]} ==
+               {"revision_mismatch", "disallowed_action"}, mixed)
+    expect(trace(dict(one, event_id="wrong"))["decision"]["status"] == "pending", one)
+    reuse = json.loads(cli(*args, "--json", stdin=json_lines(one, dict(one, actor="other")), code=1))
+    expect(reuse["invalid_decisions"][0]["errors"] == ["decision_id_reuse"]
+           and reuse["events"][0]["decision"]["actors"] == ["first"], reuse)
+    text = cli(*args, stdin=json_lines(stale))
+    expect('source_revision=1 ' in text and '"source_revision":"1"' in text
+           and 'source=' + json.dumps(event["source"]) + ' owner=' in text, text)
+    md = cli(*args, "--format", "markdown", stdin=json_lines(stale))
+    expect(r'\|' in md and r'\"1\"' in md and r'owner\=other' in md, md)
+    path.write_text(json_lines(dict(event, source_revision="1")), encoding="utf-8")
+    expect('source_revision="1" ' in cli("explain", path), "string revision lost")
+
+
+def test_explain_ranking(path, risk):
+    rows = json_lines(*(dict(risk, dedupe_key=k, occurred_at="unknown" if k in "ba" else risk["occurred_at"])
+                        for k in "bzay"))
+    events = json.loads(cli("explain", "-", "--json", stdin=rows))["events"]
+    expect([e["policy"]["interrupt_budget"]["rank"] for e in events] == [4, 2, 3, 1], events)
+    path.write_text(json.dumps(dict(schema_version=1, quiet_hours=dict(start="22:00", end="08:00"),
+                                    rules=[dict(id="later", action="defer", dedupe_key="b")])), encoding="utf-8")
+    events = json.loads(cli("explain", "-", "--policy", path, "--now", "2030-01-01", "--json", stdin=rows))["events"]
+    route = events[0]["policy"]
+    expect(route["quiet_hours"]["active"] and not route["quiet_hours"]["applied"]
+           and route["reason"] == "deferred_by_policy" and route["bucket"] == "defer"
+           and events[1]["policy"]["quiet_hours"]["applied"], events)
+
+
+def test_explain_errors(path, risk):
+    example = ROOT / "examples/policy.example.json"
+    for flags in ((), ("--policy", example, "--event-id", "a"), ("-", "--decisions", "/dev/stdin"),
+                  ("-", "-"), ("-", "--json", "--format", "text"), ("-", "--max-interrupts", "0"),
+                  ("-", "--now", "bad"), ("-", "--warn-expiring-hours", "-1"),
+                  ("-", "--policy", "/dev/stdin"), (path, "--decisions", "-", "--policy", "/dev/stdin"),
+                  ("-", "--format", "markdown", "--format", "json"),
+                  ("-", "--warn-expiring-hours", "nan"), ("-", "--warn-expiring-hours", "bad")):
+        expect_error("explain", *flags)
+    for value in ("1__2", "_1", "inf", "Infinity", "NaN", "１", "1_2"):
+        expect_error("explain", "-", "--warn-expiring-hours", value)
+    for flags in ((), ("--decisions", "-")):
+        path.write_text(" " * (1024 * 1024 + 1) + "\n" + json_lines(risk), encoding="utf-8")
+        report = json.loads(cli("explain", path, *flags, "--json", stdin="", code=1))
+        expect(report["invalid"][0]["errors"] == ["line_too_long"]
+               and report["events"][0]["identity"]["line"] == 2, report)
+    report = json.loads(cli("explain", path.parent, "--decisions", path.parent, "--json", code=1))
+    expect([r["errors"] for r in report["errors"]] == [["read"], ["read"]], report)
+    path.write_text('{"schema_version":1,"schema_version":1}', encoding="utf-8")
+    expect_error("explain", "--policy", path)
+    path.write_bytes(b"{\n\xff\n" + json_lines(risk).encode())
+    data = json.loads(cli("explain", path, "--decisions", "-", "--json", code=1, stdin="{}\n"))
+    expect([row["line"] for row in data["invalid"]] == [1, 2] and data["invalid_decisions"][0]["line"] == 1
+           and data["events"][0]["identity"]["line"] == 3 and data["status"] == "invalid", data)
+    rows = json_lines(dict(risk, source="合成\n\x1b[31m<img> [x](url)", source_revision=1.0))
+    text = cli("explain", "-", stdin=rows)
+    md = cli("explain", "/dev/stdin", "--format", "markdown", stdin=rows)
+    expect("合成 <img>" in text and md.startswith("## ") and "\x1b" not in text + md
+           and r"合成 \<img\> \[x\]\(url\)" in md, md)
+    if os.name == "posix":
+        env = dict(os.environ, TERM="xterm")
+        env.pop("NO_COLOR", None)
+        proc = subprocess.run([sys.executable, SCRIPT, "explain", "-", "--json"], env=env,
+                              preexec_fn=lambda: os.close(0), capture_output=True)
+        expect(proc.returncode == 1 and not proc.stderr and json.loads(proc.stdout)["errors"][0]["errors"]
+               == ["read"], proc)
+
+
 def main():
     decision = load("decision-required.json")
     waiting = load("internal-waiting.json")
@@ -1504,6 +1816,13 @@ def main():
         test_decision_contract(path, decision)
         test_decision_input(path, decision)
         test_decision_memory(path, decision)
+        test_policy_audit(path, decision, risk)
+        test_explain(path, decision, risk, completion)
+        test_explain_decisions(path, decision, risk)
+        test_explain_orphans(path, decision, completion, risk)
+        test_explain_records(path, decision)
+        test_explain_ranking(path, risk)
+        test_explain_errors(path, risk)
 
     print("ATTENTION_INBOX_TEST_OK")
 

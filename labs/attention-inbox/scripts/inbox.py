@@ -165,12 +165,16 @@ def reject_constant(value):
     raise ValueError(value)
 
 
-def is_duplicate(event, seen, typed=False):
+def delivery_key(event, typed=False):
     revision = event["source_revision"]
     if isinstance(revision, Decimal):
         revision = int(revision)
-    identity = ((event["dedupe_key"], type(revision), revision) if typed
-                else (event["dedupe_key"], str(revision)))
+    return ((event["dedupe_key"], type(revision), revision) if typed
+            else (event["dedupe_key"], str(revision)))
+
+
+def is_duplicate(event, seen, typed=False):
+    identity = delivery_key(event, typed)
     duplicate = identity in seen
     seen.add(identity)
     return duplicate
@@ -696,12 +700,16 @@ def zone_minutes(zone):
     return offset if zone[0] == "+" else -offset
 
 
+def local_clock(quiet, now):
+    minutes = now.hour * 60 + now.minute + zone_minutes(quiet.get("timezone", "UTC"))
+    # Only the local clock matters, even near the limits of the calendar.
+    return f"{minutes // 60 % 24:02}:{minutes % 60:02}"
+
+
 def in_quiet_hours(quiet, now):
     if not quiet:
         return False
-    minutes = now.hour * 60 + now.minute + zone_minutes(quiet.get("timezone", "UTC"))
-    # Only the local clock matters, even near the limits of the calendar.
-    clock = f"{minutes // 60 % 24:02}:{minutes % 60:02}"
+    clock = local_clock(quiet, now)
     start, end = quiet["start"], quiet["end"]
     return start <= clock < end if start < end else clock >= start or clock < end
 
@@ -714,7 +722,16 @@ def matches(item, rule):
             <= SEVERITIES.index(rule.get("max_severity", "critical")))
 
 
-def route_item(item, mutes, rules, quiet):
+def quiet_exemption(item, quiet):
+    if quiet:
+        if item["severity"] in quiet.get("allow_severities", ["critical"]):
+            return "allow_severities"
+        if item["kind"] in quiet.get("allow_kinds", []):
+            return "allow_kinds"
+    return None
+
+
+def route_item(item, mutes, rules, quiet, trace=None):
     for mute in mutes:
         if matches(item, mute):
             item.update(matched_rule=mute["id"], reason=mute.get("reason", "muted_by_policy"))
@@ -725,16 +742,19 @@ def route_item(item, mutes, rules, quiet):
         item["matched_rule"] = rule["id"]
         if "channel" in rule:
             item["channel"] = rule["channel"]
-        if rule["action"] == "suppress":
-            item["reason"] = rule.get("reason", "suppressed_by_policy")
-            return "suppressed"
-        if rule["action"] == "defer":
-            item["reason"] = rule.get("reason", "deferred_by_policy")
-            return "defer"
-        item["reason"] = rule.get("reason", item["reason"])
+        action = rule["action"]
+        default = {"suppress": "suppressed_by_policy", "defer": "deferred_by_policy",
+                   "interrupt": item["reason"]}[action]
+        item["reason"] = rule.get("reason", default)
+        if trace is not None:
+            trace["matched_rule"] = dict(id=rule["id"], action=action, channel=rule.get("channel"),
+                                         reason=item["reason"])
+        if action != "interrupt":
+            return "suppressed" if action == "suppress" else "defer"
         break
-    if (quiet and item["severity"] not in quiet.get("allow_severities", ["critical"])
-            and item["kind"] not in quiet.get("allow_kinds", [])):
+    if quiet and not quiet_exemption(item, quiet):
+        if trace is not None:
+            trace["quiet_hours"]["applied"] = True
         item["reason"] = "quiet_hours"
         return "defer"
     return "interrupt"
@@ -829,9 +849,9 @@ def triage_results(path, line_limit=None, single_object=False, decision_mode=Fal
 
 
 def read_triage_inputs(paths, report, include=None, on_suppressed=None, line_limit=None,
-                       single_object=False, decision_mode=False):
+                       single_object=False, decision_mode=False, history=None):
     suppress = on_suppressed or report["suppressed"].append
-    seen = set()
+    seen = {} if history is not None else set()
     active = {}
     for raw_path in paths:
         path = os.fsencode(raw_path).decode("utf-8", errors="backslashreplace")
@@ -856,15 +876,24 @@ def read_triage_inputs(paths, report, include=None, on_suppressed=None, line_lim
             event = result["event"]
             if include is not None and not include(event):
                 continue
-            if is_duplicate(event, seen, typed=decision_mode):
-                result.update(event_result(event, duplicate=True))
             source = event["source"]
             if source not in report["by_source"]:
                 report["by_source"][source] = dict.fromkeys(("valid_events",) + BUCKETS, 0)
             report["by_source"][source]["valid_events"] += 1
             item = dict(event, input=path, line=result["line"], outcome=result["outcome"],
                         reason=result["reason"], gate_id=event.get("decision", {}).get("gate_id", ""))
-            if result["reason"] == "duplicate":
+            if history is not None:
+                identity = delivery_key(event, decision_mode)
+                duplicate = identity in seen
+                history.append(item)
+                if duplicate:
+                    item["duplicate_of"] = seen[identity]
+                else:
+                    seen[identity] = location(item)
+            else:
+                duplicate = is_duplicate(event, seen, typed=decision_mode)
+            if duplicate:
+                item.update(outcome="SUPPRESS", reason="duplicate")
                 stats["duplicates"] += 1
                 suppress(item)
                 continue
@@ -872,6 +901,8 @@ def read_triage_inputs(paths, report, include=None, on_suppressed=None, line_lim
             if key in active:
                 previous = active.pop(key)
                 previous["reason"] = "superseded"
+                if history is not None:
+                    previous["superseded_by"] = location(item)
                 suppress(previous)
             if item["outcome"] == "SUPPRESS":
                 suppress(item)
@@ -884,7 +915,7 @@ def input_report():
     return dict(status="ok", by_input=[], by_source={}, invalid=[], errors=[], suppressed=[])
 
 
-def apply_policy(report, active, policy, now, override):
+def apply_policy(report, active, policy, now, override, traces=None):
     quiet = policy.get("quiet_hours")
     limit = override if override is not None else policy.get("max_interrupts")
     report.update(now=now.isoformat(), policy=policy.get("policy_name", "default"),
@@ -897,13 +928,27 @@ def apply_policy(report, active, policy, now, override):
         else:
             mutes.append(mute)
     for item in active.values():
-        bucket = route_item(item, mutes, policy.get("rules", []), quiet if report["quiet_hours_active"] else None)
+        trace = None
+        if traces is not None:
+            exemption = quiet_exemption(item, quiet)
+            trace = traces[item["dedupe_key"]] = dict(
+                matched_rule=None, matched_mute=None, other_matching_rules=[],
+                quiet_hours=dict(active=report["quiet_hours_active"], exempt=bool(exemption),
+                                 exempt_reason=exemption, applied=False),
+                interrupt_budget=dict(limit=limit, rank=None, overflow_deferred=False))
+        bucket = route_item(item, mutes, policy.get("rules", []),
+                            quiet if report["quiet_hours_active"] else None, trace)
         report[bucket].append(item)
 
     interrupts = report["interrupt"]
     interrupts.sort(key=triage_priority)
+    if traces is not None:
+        for rank, item in enumerate(interrupts, 1):
+            traces[item["dedupe_key"]]["interrupt_budget"]["rank"] = rank
     if limit is not None:
         for item in interrupts[limit:]:
+            if traces is not None:
+                traces[item["dedupe_key"]]["interrupt_budget"]["overflow_deferred"] = True
             item["reason"] = "interruption_budget_exceeded"
             report["defer"].append(item)
         del interrupts[limit:]
@@ -963,10 +1008,13 @@ def print_triage(report, markdown, include_suppressed):
 
 
 def validate_stdin(args, parser):
-    count = sum(path in STDIN_PATHS for path in args.inputs)
+    decisions = getattr(args, "decisions", [])
+    count = sum(path in STDIN_PATHS for path in args.inputs + decisions)
     if count > 1:
         parser.error("only one input may read stdin")
     if count and args.policy == Path("/dev/stdin"):
+        if decisions:
+            parser.error("--policy and inputs cannot share stdin")
         parser.error("--policy and event inputs cannot share stdin")
 
 
@@ -989,8 +1037,8 @@ def positive_integer(value):
     return int(value)
 
 
-def add_review_options(review):
-    review.add_argument("inputs", nargs="+", help="JSONL paths in order, at most one - or /dev/stdin for stdin")
+def add_review_options(review, nargs="+"):
+    review.add_argument("inputs", nargs=nargs, help="JSONL paths in order, at most one - or /dev/stdin for stdin")
     review.add_argument("--policy", type=Path, metavar="FILE")
     review.add_argument("--now", metavar="ISO", help="reference time (default: current UTC)")
     review.add_argument("--max-interrupts", type=positive_integer, metavar="N")
@@ -1597,7 +1645,7 @@ RECONCILE_GROUPS = ("pending", "resolved", "conflicted", "risk_alerts", "stale_d
                     "rejected_decisions", "orphaned_decisions", "invalid_events", "invalid_decisions", "errors")
 
 
-def collect_reconciliation(args):
+def reconcile_inputs(args, history=None):
     inputs = input_report()
     snapshot = {}
     suppressed_count = 0
@@ -1609,7 +1657,8 @@ def collect_reconciliation(args):
         if item["reason"] not in ("duplicate", "superseded"):
             snapshot[item["dedupe_key"]] = item
 
-    active = read_triage_inputs(args.inputs, inputs, on_suppressed=suppressed, decision_mode=True)
+    active = read_triage_inputs(args.inputs, inputs, on_suppressed=suppressed, decision_mode=True,
+                                history=history)
     snapshot.update(active)
     report = {name: [] for name in RECONCILE_GROUPS}
     report.update(status=inputs["status"], invalid_events=inputs["invalid"], errors=inputs["errors"],
@@ -1658,6 +1707,13 @@ def collect_reconciliation(args):
                 duplicate_count=sum(repeats[r["decision_id"]] for r in records)))
     report["counts"] = {name: len(report[name]) for name in RECONCILE_GROUPS}
     report["counts"].update(suppressed=report["suppressed_count"], filtered_out=report["filtered_out"])
+    if history is not None:
+        report["decision_traces"] = decision_traces(report, decisions, repeats)
+    return report, active
+
+
+def collect_reconciliation(args):
+    report, _ = reconcile_inputs(args)
     return report
 
 
@@ -1718,6 +1774,333 @@ def reconcile(args):
         getattr(args, "fail_on_" + flag) and report[group] for flag, group in FAIL_GROUPS.items()))
 
 
+def add_explain_parser(sub):
+    audit = sub.add_parser("explain", help="audit a policy or trace event routing and decisions",
+                           allow_abbrev=False)
+    audit.epilog = "Supply event inputs, --policy for a static audit, or both. Filters only affect display."
+    add_review_options(audit, nargs="*")
+    audit.add_argument("--decisions", action="append", default=[], metavar="FILE")
+    audit.add_argument("--warn-expiring-hours", default="24", metavar="H",
+                       help="report mutes expiring within H hours (default 24, zero disables)")
+    for flag, label in (("event-id", "ID"), ("dedupe-key", "KEY"), ("task-ref", "REF")):
+        audit.add_argument("--" + flag, action="append", default=[], metavar=label)
+    audit.add_argument("--only-changed", action="store_true", help="show policy or decision changes only")
+    audit.add_argument("--fail-on-findings", action="store_true", help="exit 1 on policy warnings")
+    audit.set_defaults(min_severity="low")
+    return audit
+
+
+def routed_domain():
+    # Enumerate the finite, correlated fields. A non-concrete decision can
+    # still carry any gate_id, which read_triage_inputs retains even for risks.
+    gate = dict(required=True, gate_id="gate", question="?", allowed_actions=["yes"])
+    for kind in KINDS:
+        for severity in SEVERITIES:
+            for decision in ({}, gate):
+                outcome, _ = classify(dict(kind=kind, severity=severity, decision=decision))
+                if outcome != "SUPPRESS":
+                    yield kind, severity, outcome
+
+
+def predicate_domain(entry, domain):
+    constraints = {key: entry[key] for key in ("kind", "severity", "outcome", "min_severity",
+                                              "max_severity") if key in entry}
+    return {(kind, severity, outcome) for kind, severity, outcome in domain
+            if matches(dict(kind=kind, severity=severity, outcome=outcome, task_ref=""), constraints)}
+
+
+def covers_text_fields(earlier, later):
+    if any(field in earlier and earlier[field] != later.get(field)
+           for field in ("source", "owner", "gate_id", "dedupe_key", "task_ref")):
+        return False
+    return later.get("task_ref", later.get("task_ref_prefix", "")).startswith(
+        earlier.get("task_ref_prefix", ""))
+
+
+def audit_policy(policy, now, hours, findings):
+    quiet = policy.get("quiet_hours", {})
+    clock = dict(configured=bool(quiet), active=in_quiet_hours(quiet, now),
+                 timezone=quiet.get("timezone", "UTC"), local_clock=local_clock(quiet, now),
+                 allow_severities=quiet.get("allow_severities", ["critical"] if quiet else []),
+                 allow_kinds=quiet.get("allow_kinds", []))
+    domain = list(routed_domain())
+    for target in ("mute", "rule"):
+        earlier = []
+        for entry in policy.get(target + "s", []):
+            def finding(code, message, severity="warning", **details):
+                findings.append(dict(code=code, severity=severity, target_type=target,
+                                     target_id=entry["id"], message=message, **details))
+
+            until = utc_time(entry["until"]) if "until" in entry else None
+            if until and until <= now:
+                finding("expired_mute", "Mute expired at " + entry["until"])
+            elif until and hours and (until - now) // MICROSECOND <= hours * HOUR_US:
+                finding("expiring_mute", "Mute expires at " + entry["until"], "info")
+
+            possible = predicate_domain(entry, domain)
+            if "task_ref" in entry and not entry["task_ref"].startswith(entry.get("task_ref_prefix", "")):
+                finding("unsatisfiable_" + target, "Task reference does not start with the required prefix")
+                continue
+            if not possible:
+                if "severity" in entry and "min_severity" in entry and (
+                        SEVERITIES.index(entry["severity"]) < SEVERITIES.index(entry["min_severity"])):
+                    message = "Exact severity falls below min_severity"
+                else:
+                    message = "Only high or critical failures and risk alerts can produce RISK_ALERT"
+                finding("unsatisfiable_rule", message)
+                continue
+            if until and until <= now:
+                continue
+            for prior, prior_domain, end in earlier:
+                if end and (not until or end < until):
+                    continue
+                if possible <= prior_domain and covers_text_fields(prior, entry):
+                    if target == "rule":
+                        finding("shadowed_rule", "An earlier rule matches every eligible event",
+                                shadowed_by=prior["id"])
+                    else:
+                        finding("redundant_mute", "An earlier mute covers the entire remaining window",
+                                "info", shadowed_by=prior["id"])
+                    break
+            earlier.append((entry, possible, until))
+    return clock
+
+
+def location(item):
+    return {key: item[key] for key in ("event_id", "input", "line")}
+
+
+def decision_traces(report, decisions, repeats):
+    traces = {}
+    for group, status in (("pending", "pending"), ("resolved", "decided"), ("conflicted", "conflict"),
+                          ("risk_alerts", "not_applicable")):
+        for item in report[group]:
+            trace = dict(status=status, records=[], issues=[])
+            if group == "resolved":
+                trace["decided_at"] = item["decided_at"]
+            traces[item["dedupe_key"]] = trace
+
+    reasons = {row["decision_id"]: row["reason"]
+               for group in ("stale_decisions", "rejected_decisions", "orphaned_decisions")
+               for row in report[group]}
+    orphans = {}
+    for identity, row in decisions.items():
+        key = row["dedupe_key"]
+        if key not in traces:
+            traces[key] = dict(status="not_applicable", records=[], issues=[])
+        trace = traces[key]
+        record = {k: row[k] for k in DECISION_FIELDS + ("decision_id", "action", "decided_at")}
+        record.update(actor=row.get("actor"), duplicate_count=repeats[identity], status="valid")
+        if identity in reasons:
+            reason = reasons[identity]
+            orphan = trace["status"] == "not_applicable"
+            record.update(reason=reason, status="orphaned" if orphan else
+                          "stale" if reason == "revision_mismatch" else "rejected")
+            trace["issues"].append(record)
+            if orphan:
+                orphans[identity] = record
+        trace["records"].append(record)
+
+    for trace in traces.values():
+        valid = [r for r in trace["records"] if r["status"] == "valid"]
+        trace.update(decision_ids=[r["decision_id"] for r in valid],
+                     actions=list(dict.fromkeys(r["action"] for r in valid)),
+                     actors=list(dict.fromkeys(r["actor"] for r in valid if r["actor"] is not None)),
+                     duplicate_count=sum(r["duplicate_count"] for r in valid))
+        if (trace["status"] == "pending" and trace["issues"]
+                and all(r["reason"] == "revision_mismatch" for r in trace["issues"])):
+            trace["status"] = "stale"
+    report["orphaned_decisions"] = [orphans[r["decision_id"]] for r in report["orphaned_decisions"]]
+    return traces
+
+
+def route_traces(active, policy, now, override, report):
+    routing = dict(suppressed=[])
+    traces = {}
+    apply_policy(routing, active, policy, now, override, traces)
+    counts = {}
+    for group in ("mutes", "rules"):
+        counts[group] = {r["id"]: dict(id=r["id"], hit_count=0, shadowed_hit_count=0)
+                         for r in policy.get(group, [])}
+        report[group] = list(counts[group].values())
+    expired = routing["expired_mutes"]
+    expired_ids = {m["id"] for m in expired}
+    for bucket in BUCKETS:
+        for item in routing[bucket]:
+            trace = traces[item["dedupe_key"]]
+            trace.update(bucket="suppress" if bucket in ("muted", "suppressed") else bucket,
+                         channel=item.get("channel"), reason=item["reason"],
+                         skipped_expired_mutes=[m["id"] for m in expired if matches(item, m)])
+            if "matched_rule" not in item:
+                continue
+            muted = bucket == "muted"
+            group = "mutes" if muted else "rules"
+            winner = item["matched_rule"]
+            counts[group][winner]["hit_count"] += 1
+            if muted:
+                trace["matched_mute"] = dict(id=winner, reason=item["reason"])
+            for entry in policy[group]:
+                name = entry["id"]
+                if name != winner and not (muted and name in expired_ids) and matches(item, entry):
+                    counts[group][name]["shadowed_hit_count"] += 1
+                    if not muted:
+                        trace["other_matching_rules"].append(name)
+    return traces
+
+
+def event_trace(item, route, decision):
+    identity = {key: item[key] for key in ("event_id", "task_ref", "dedupe_key", "source", "owner",
+                                          "kind", "severity", "gate_id", "source_revision", "occurred_at",
+                                          "input", "line")}
+    outcome, reason = classify(item)
+    if "duplicate_of" in item:
+        stream = dict(state="duplicate", duplicate_of=item["duplicate_of"])
+    elif "superseded_by" in item:
+        stream = dict(state="superseded", superseded_by=item["superseded_by"])
+    else:
+        stream = dict(state="suppressed_base" if outcome == "SUPPRESS" else "active")
+    trace = dict(identity=identity, base=dict(outcome=outcome, reason=reason), stream=stream)
+    active = stream["state"] == "active"
+    verdict = "interrupt" if active else "suppress"
+    changed = False
+    explanation = [{
+        "concrete_decision": "A concrete decision is required",
+        "meaningful_risk": "High or critical risk",
+        "meaningful_failure": "High or critical failure",
+        "routine_completion": "Routine completion",
+        "no_concrete_user_decision": "No concrete decision was requested",
+        "no_attention_needed": "No attention needed",
+    }[reason]]
+    if not active:
+        if decision:
+            trace["decision"] = decision
+        if "duplicate_of" in stream:
+            explanation.append("duplicate of " + stream["duplicate_of"]["event_id"])
+        elif "superseded_by" in stream:
+            explanation.append("superseded by " + stream["superseded_by"]["event_id"])
+    else:
+        if route:
+            trace["policy"] = route
+            verdict = route["bucket"]
+            match = route["matched_mute"] or route["matched_rule"]
+            changed = bool(match or verdict != "interrupt")
+            if match:
+                explanation.append(("mute " if route["matched_mute"] else "rule ") + match["id"])
+            if route["quiet_hours"]["applied"]:
+                explanation.append("deferred during quiet hours")
+            elif route["interrupt_budget"]["overflow_deferred"]:
+                explanation.append("deferred because the interrupt limit was reached")
+            elif match:
+                explanation.append({"interrupt": "interrupt now", "defer": "defer", "suppress": "suppress"}[verdict])
+        if decision:
+            trace["decision"] = decision
+            if decision["status"] != "not_applicable":
+                verdict = decision["status"]
+                explanation.append({"decided": "decision recorded", "pending": "awaiting decision",
+                                    "conflict": "decisions disagree", "stale": "decision is out of date"}[verdict])
+    trace["final"] = dict(verdict=verdict, changed_by_policy=changed,
+                          explanation=single_line(", ".join(explanation)))
+    return trace
+
+
+def collect_explanation(args, policy, now, hours, filters):
+    report = dict(status="ok", now=now.isoformat(), findings=[], events=[], orphaned_decisions=[],
+                  duplicate_count=0, invalid=[], invalid_decisions=[], errors=[])
+    if args.policy:
+        report["policy"] = policy.get("policy_name", "default")
+        report["quiet_hours"] = audit_policy(policy, now, hours, report["findings"])
+    if not args.inputs:
+        return report
+
+    def selected(row):
+        return all(not values or row[key] in values for key, values in filters.items())
+
+    history = []
+    decisions = {}
+    latest = {}
+    if args.decisions:
+        inputs, active = reconcile_inputs(args, history)
+        decisions = inputs["decision_traces"]
+        latest = {item["dedupe_key"]: item for item in history if "duplicate_of" not in item}
+        report["duplicate_count"] = inputs["duplicate_count"]
+        report["orphaned_decisions"] = [r for r in inputs["orphaned_decisions"] if selected(r)]
+        report.update(invalid=inputs["invalid_events"], invalid_decisions=inputs["invalid_decisions"])
+    else:
+        inputs = input_report()
+        active = read_triage_inputs(args.inputs, inputs, history=history, line_limit=DECISION_EVENT_LIMIT)
+        report["invalid"] = inputs["invalid"]
+    report.update(status=inputs["status"], errors=inputs["errors"])
+    routes = route_traces(active, policy, now, args.max_interrupts, report)
+    for item in history:
+        if not selected(item):
+            continue
+        key = item["dedupe_key"]
+        decision = decisions.get(key) if latest.get(key) is item else None
+        trace = event_trace(item, routes.get(key), decision)
+        if args.only_changed and not (trace["final"]["changed_by_policy"] or
+                                      trace["final"]["verdict"] in ("decided", "conflict", "stale", "expired")):
+            continue
+        report["events"].append(trace)
+    return report
+
+
+def print_explanation(report, markdown):
+    def line(label, fields):
+        parts = []
+        for name, value in fields.items():
+            if value is None or value == []:
+                continue
+            if isinstance(value, str):
+                value = single_line(value)
+            rendered = decision_display(int(value) if isinstance(value, Decimal) else value)
+            parts.append(name + "=" + (rendered.translate(MARKDOWN_ESCAPES) if markdown else rendered))
+        print("- " + label + " " + " ".join(parts))
+
+    heading = "## " if markdown else ""
+    print(f"{heading}Attention explanation ({report['status']}) at {report['now']}")
+    if "policy" in report:
+        line("Policy", dict(name=report["policy"]))
+        line("Quiet hours", report["quiet_hours"])
+    for group in ("findings", "mutes", "rules", "orphaned_decisions", "invalid", "invalid_decisions", "errors"):
+        for row in report.get(group, []):
+            line(group, row)
+    for event in report["events"]:
+        print()
+        for step, fields in event.items():
+            line(step, fields)
+
+
+def explain(args, parser):
+    filters = {key: set(getattr(args, key)) for key in ("event_id", "dedupe_key", "task_ref")}
+    if not args.inputs:
+        if not args.policy:
+            parser.error("provide event inputs or --policy")
+        if any(filters.values()) or args.only_changed or args.decisions:
+            parser.error("event filters and --decisions require event inputs")
+    if len(set(args.format)) > 1:
+        parser.error("conflicting --format values")
+    validate_stdin(args, parser)
+    output, now = report_options(args, parser)
+    if not re.fullmatch(r"[+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", args.warn_expiring_hours):
+        parser.error("--warn-expiring-hours requires a non-negative decimal number")
+    try:
+        hours = Decimal(args.warn_expiring_hours)
+    except InvalidOperation:
+        parser.error("--warn-expiring-hours requires a number")
+    if not hours.is_finite() or hours < 0 or not math.isfinite(float(hours)):
+        parser.error("--warn-expiring-hours must be non-negative and finite")
+    # Compare exactly at the inclusive boundary. Windows that underflow a float
+    # are below timestamp precision and need no expansion of tiny exponents.
+    hours = Fraction(hours) if float(hours) > 0 else 0
+    report = collect_explanation(args, load_policy(args.policy, parser), now, hours, filters)
+    if output == "json":
+        print(json.dumps(report, ensure_ascii=False, default=int))
+    else:
+        print_explanation(report, output == "markdown")
+    return int(report["status"] == "invalid" or
+               (args.fail_on_findings and any(f["severity"] == "warning" for f in report["findings"])))
+
+
 class StoreOnce(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         if getattr(namespace, self.dest) is not None:
@@ -1743,9 +2126,20 @@ def add_decision_parsers(sub):
         compare.add_argument("--fail-on-" + flag, action="store_true")
 
 
+class PlainFormatter(argparse.HelpFormatter):
+    # Python 3.14 constructs formatters before applying the parser's color setting.
+    def _set_color(self, color):
+        super()._set_color(False)
+
+
 class InboxParser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        if sys.version_info >= (3, 14):
+            kwargs.update(color=False, formatter_class=PlainFormatter)
+        super().__init__(*args, **kwargs)
+
     def error(self, message):
-        if sys.argv[1:2] in (["diff"], ["triage"], ["stats"]):
+        if sys.argv[1:2] in (["diff"], ["triage"], ["stats"], ["explain"]):
             self.exit(1, sys.argv[1] + ": " + single_line(message) + "\n")
         super().error(message)
 
@@ -1796,6 +2190,8 @@ def main():
                 analyze = add_stats_parser(sub)
                 if sys.argv[1:2] != ["stats"]:
                     add_decision_parsers(sub)
+                    if sys.argv[1:2] not in (["decide"], ["reconcile"]):
+                        audit = add_explain_parser(sub)
     argv = sys.argv[1:]
     if argv[:1] == ["stats"]:
         # argparse otherwise treats a negative HH:MM offset as another option.
@@ -1805,6 +2201,9 @@ def main():
             if arg == "--tz" and index + 1 < len(argv) and ZONE.fullmatch(argv[index + 1]):
                 argv[index:index + 2] = ["--tz=" + argv[index + 1]]
     args = parser.parse_args(argv)
+
+    if args.command == "explain":
+        return explain(args, audit)
 
     if args.command in ("decide", "reconcile"):
         args.format = args.format or "text"

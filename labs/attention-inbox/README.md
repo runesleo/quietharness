@@ -123,6 +123,52 @@ python3 scripts/inbox.py triage fixtures/events.jsonl --json --fail-on-interrupt
 
 参数或策略无效时退出码为 1。输入有误时保留有效结果，在 `invalid` 中标明输入和从 1 开始的行号，遇到无效 UTF-8 行时继续处理同一输入的后续行。读取或编码错误另列在 `errors`，退出码为 1。输入有效时默认返回 0。指定 `--fail-on-interrupt` 且最终仍有立即提醒时，打印完整报告后返回 1。
 
+## 用 `explain` 检查策略、追踪单条提醒
+
+在 `labs/attention-inbox` 下运行。以下任务、标识和时间均为合成数据。命令只读，报告写到标准输出。
+
+```bash
+python3 scripts/inbox.py explain --policy examples/policy.example.json \
+  --now 2030-01-02T00:00:00Z --warn-expiring-hours 24 --fail-on-findings
+python3 scripts/inbox.py explain fixtures/events.jsonl examples/adapter-output.jsonl \
+  --policy examples/policy.example.json --now 2030-01-02T00:00:00Z \
+  --max-interrupts 1 --decisions examples/decisions.example.jsonl --only-changed --json
+python3 scripts/inbox.py explain - --event-id evt-batch-2 --format markdown < fixtures/events.jsonl
+```
+
+### 策略检查和路由
+
+只检查策略时必须传 `--policy`。报告显示当地时钟、静默时段是否生效及放行条件。`--now` 默认取当前 UTC 时间。第一例中静音恰好在 24 小时后到期。
+
+- `--warn-expiring-hours` 默认 24，设为 0 关闭即将到期提示。接受非负 ASCII 十进制数和科学计数法（如 `.5`、`5e-1`），拒绝下划线、空白、负数、NaN、无穷及转换为浮点数时溢出的值。到期时间等于当前时间时已过期，等于提示窗口上限时仍提示。比较采用 UTC 时刻，前一条静音与后一条同时到期也可构成完整覆盖。
+- 即将到期和重复覆盖的静音仅作提示。已过期的静音、条件矛盾的静音或规则、被前一条完全覆盖的规则会产生警告。`--fail-on-findings` 在有警告时输出报告后返回 1。`mutes` 和 `rules` 分别统计首条命中次数与被前项抢先命中的次数。
+- `events` 按投递顺序显示 `identity`、基础分类 `base`、投递状态 `stream` 和最终结果 `final`。重复投递指向首次投递，不会重开已关闭的提醒。第三例可查看这一关系。
+- 每条活跃事件都有 `policy`，包含 `bucket`、`channel`、`reason`、命中详情、`quiet_hours` 和 `interrupt_budget`。默认路由为 `interrupt`，渠道和预算上限为 `null`，`final.changed_by_policy` 为 `false`。静音和规则静默都显示为 `suppress`。规则直接指定 `defer` 时，即使静默时段生效，`quiet_hours.applied` 也为 `false`。
+- 中断候选的 `rank` 从 1 开始，待决策项优先，再按严重程度从高到低、时间从早到晚排序。未知时间排在已知时间后，同时间或均未知时按 `dedupe_key` 字典序排列。超预算延后的事件保留原排名，未进入中断候选的事件排名为 `null`。
+
+### 决策核对与筛选
+
+默认沿用 `triage` 的去重规则。加上可重复的 `--decisions` 后沿用 `reconcile` 的严格校验和版本类型比较。待决策项的 `final.verdict` 取 `decision.status`，原路由仍保留在 `policy.bucket`。
+
+| `decision.status` | 含义 |
+| --- | --- |
+| `decided` | 至少一条有效选择，所有有效选择的操作相同。 |
+| `conflict` | 有效选择中出现不同操作。 |
+| `stale` | 没有有效选择，至少一条记录未通过核对，且原因全部为 `revision_mismatch`。 |
+| `pending` | 没有选择，或没有有效选择且存在其他原因。旧版本与 `disallowed_action` 并存、仅有 `event_id_mismatch` 都属于此类。 |
+| `not_applicable` | 风险提醒，或有孤立决策关联的最新基础静默事件。保留原路由或静默结果。 |
+
+- `decision.records` 按输入顺序保留每个首次通过格式校验的决策 ID 对应的记录。每条含 `decision_id`、`event_id`、`task_ref`、`dedupe_key`、`gate_id`、`source_revision`、`action`、`actor`（缺省为 `null`）、`decided_at`、`duplicate_count` 和 `status`（`valid`、`stale`、`rejected` 或 `orphaned`）。未通过核对的记录另含 `reason`，也列入 `decision.issues`。不输出决策备注。决策契约没有到期时间。
+- `decision_ids`、`actions`、`actors` 和事件的决策重复计数只汇总有效选择。`decided` 的 `decision.decided_at` 取有效选择中最晚的时间。相同 ID、相同内容的重放只增加重复计数，顶层 `duplicate_count` 统计全部决策重放。相同 ID、不同内容的后续记录记入 `invalid_decisions`，错误为 `decision_id_reuse`。
+- 顶层 `orphaned_decisions` 列出找不到事件的决策（`unknown_dedupe_key`）和最新事件无需决策的记录（`not_action_required`）。后者也关联到该键最新的非重复事件，包括完成事件。历史版本和重复投递不挂接这些记录。
+- `--event-id`、`--dedupe-key`、`--task-ref` 各自可重复，同一字段任选一个值，不同字段须同时满足。事件按自身标识筛选并保留完整核对详情，顶层孤立决策按决策中记录的标识独立筛选。`--only-changed` 仅限制事件列表，保留命中静音或规则、因静默时段或预算延后、或核对结果为 `decided`、`conflict`、`stale` 的事件。排名和计数始终基于全部输入。
+
+### 输入、输出与退出码
+
+事件 JSONL 每行最多 1 MiB（不含 LF 或 CRLF），超长行记为 `line_too_long`，继续处理下一行。事件和决策合计最多用一次 `-` 或 `/dev/stdin`。使用 `--policy /dev/stdin` 时事件和决策都必须从文件读取。
+
+默认文本，可选 `--format markdown`、`--format json` 或 `--json`，格式选项不能互相冲突。文本和 Markdown 中，字符串按 JSON 加引号并转义，整数不加引号，例如合成版本 `1` 与 `"1"`。Markdown 在序列化后再转义特殊字符。正常返回 0，参数、策略或输入无效返回 1。无效行不影响其他有效结果，详见 `invalid`、`invalid_decisions` 和 `errors`。输出管道提前关闭触发 `BrokenPipeError` 时返回 141。
+
 ## 用 `decide` 记录选择，用 `reconcile` 核对结果
 
 在 `labs/attention-inbox` 下运行。以下事件、任务、标识和时间均为合成数据。两个命令都只读，结果写到标准输出。`DECISION_RECORDED` 表示已输出一条[决策记录](schema/inbox-decision.schema.json)。保存记录、回写任务和恢复执行仍由原系统负责。
