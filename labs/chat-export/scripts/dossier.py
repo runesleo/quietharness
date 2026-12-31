@@ -49,6 +49,12 @@ ESCAPE = str.maketrans({c: "\\" + c for c in string.punctuation})
 
 
 class Cleaner:
+    assignment = ASSIGNMENT
+    sensitive = SENSITIVE
+    phone = PII["phone"]
+    extra = EXTRA
+    redactions = common.REDACTIONS
+
     def __init__(self, args):
         self.enabled = not args.no_redact
         self.mask_pii = self.enabled and args.mask_pii
@@ -80,12 +86,12 @@ class Cleaner:
             yield marker.start(), pos, "privkey"
             marker = following
 
-    @staticmethod
-    def assignments(text):
+    @classmethod
+    def assignments(cls, text):
         # Test names separately and scan each value once, even for nested assignments.
         consumed = line_end = 0
-        for match in ASSIGNMENT.finditer(text):
-            if match.start() < consumed or not SENSITIVE.search(match[1]):
+        for match in cls.assignment.finditer(text):
+            if match.start() < consumed or not cls.sensitive.search(match[1]):
                 continue
             if match.start() and PARAM_NAME.match(text, match.start() - 1):
                 continue
@@ -123,10 +129,10 @@ class Cleaner:
         for pattern, category in ((USERINFO, "url_userinfo"), (PARAM, "url_param")):
             for match in pattern.finditer(text):
                 yield (*match.span(1), category)
-        for category, pattern in EXTRA.items():
+        for category, pattern in self.extra.items():
             for match in pattern.finditer(text):
                 yield (*match.span(), category)
-        for pattern, replacement in common.REDACTIONS[1:]:
+        for pattern, replacement in self.redactions[1:]:
             if replacement == r"\1=<REDACTED>":
                 continue
             if replacement.startswith("\\1"):
@@ -142,10 +148,10 @@ class Cleaner:
             # Exclude whole ISO spans, including fractional seconds and offsets.
             start = 0
             for stamp in ISO.finditer(text):
-                for match in PII["phone"].finditer(text, start, stamp.start()):
+                for match in self.phone.finditer(text, start, stamp.start()):
                     yield (*match.span(), "phone")
                 start = stamp.end()
-            for match in PII["phone"].finditer(text, start):
+            for match in self.phone.finditer(text, start):
                 yield (*match.span(), "phone")
 
     def redact(self, text):
