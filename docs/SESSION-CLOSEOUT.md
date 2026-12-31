@@ -94,6 +94,8 @@ scripts/session-leftover-guard.py --text "<你最后那段回复>"
 
 扫最后的回复里有没有"待确认""回头再说""剩余"这类悬空表述。有告警就回到第 2 步补落点，然后再收。
 
+公开仓库提供只读等价命令 [`labs/session-hooks/scripts/closeout.py`](../labs/session-hooks/README.md)。
+
 ## 收益
 
 - **下次接手第一句话就能干活**，不用重读几万 token 的上下文——不管接手的是换了模型的你自己，还是别人。

@@ -94,6 +94,8 @@ scripts/session-leftover-guard.py --text "<your final message>"
 
 It scans your closing message for dangling phrases — "to be confirmed," "we'll revisit," "remaining." If it fires, go back to step 2 and give those items a destination before closing.
 
+The public repository provides a read-only equivalent in [`labs/session-hooks/scripts/closeout.py`](../labs/session-hooks/README.en.md).
+
 ## What it buys
 
 - **The next session is productive from its first sentence**, with no need to re-read tens of thousands of tokens of context — whether the one picking it up is a different model or a different person.

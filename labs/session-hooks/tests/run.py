@@ -2027,6 +2027,242 @@ def checklist_shared_archive():
     expect(all(archive.read_text().count(f"Synthetic {i}") == 1 for i in range(3)), archive)
 
 
+CLOSEOUT = LAB / "scripts" / "closeout.py"
+
+
+def closeout(*args, data=b"", code=0, lang="zh", cwd=None):
+    proc = subprocess.run([sys.executable, CLOSEOUT, *args], input=data, capture_output=True,
+                          cwd=cwd or TMP, env=dict(os.environ, SESSION_HOOKS_LANG=lang), timeout=10)
+    expect(proc.returncode == code and b"Traceback" not in proc.stderr, proc)
+    return proc.stdout.decode()
+
+
+@case
+def closeout_phrases():
+    phrases = ["待确认", "待定", "回头再说", "回头再看", "稍后处理", "晚点再说", "剩余", "之后再说",
+               "有待确认", "待跟进", "后续再", "TBD", "to be confirmed", "to be decided",
+               "will confirm later", "follow up later", "remaining", "do it later", "later maybe",
+               "check later", "revisit later", "we'll revisit", "we’ll revisit", "will revisit", "deal with … later"]
+    text = "\n".join(phrases).replace("剩余", "剩余 3 条").replace("TBD", "tBd")
+    report = json.loads(closeout("--json", "--text", text, code=1))
+    expect(report["version"] == 1 and len(report["inputs"]) == 1, report)
+    expect(set(phrases) <= set(report["phrases"]), report)
+    expect(report["summary"]["dangling"] == len(phrases), report)
+    for i, (phrase, item) in enumerate(zip(phrases, report["findings"]), 1):
+        expect(item["line"] == i and item["phrase"].lower() == phrase.lower(), item)
+        expect(item["classification"] == "dangling" and item["input"] in report["inputs"], item)
+    extra = json.loads(closeout("--phrase", "defer?", "--phrase", "另议", "--json",
+                                "--text", "Defer? 另议 TBD deferred bilateral", code=1))
+    expect(extra["summary"]["dangling"] == 3 and "另议" in extra["phrases"], extra)
+
+
+@case
+def closeout_context():
+    text = "> 待确认\n````md\n剩余\n```\ncheck later\n````\n~~~\nTBD\n~~~\n``x`待定`` and `check later`"
+    report = json.loads(closeout("--json", data=text.encode()))
+    expect(report["summary"] == dict(ignored_code=5, ignored_quote=1, landed=0, negated=0, dangling=0), report)
+    out = closeout("-", "--include-quotes", "--strict", data=text.encode(), code=1)
+    expect("汇总" in out and "-:1 [dangling] 待确认" in out, out)
+    out = closeout("--text", "```TBD``` check later", code=1)
+    expect("ignored_code=1" in out and "dangling=1" in out, out)
+    negated = ["没有待确认", "无待定", "不存在剩余", "不再回头再看", "没什么待跟进", "没待定",
+               "NO remaining", "not TBD", "nothing remaining", "without any TBD"]
+    landed = ["next_action", "inbox", "任务卡", "已落到", "已写入", "已记录", "落到", "不做了",
+              "不做", "recorded in", "Tracked In", "added to"]
+    text = "\n".join(negated + ["待确认 " + marker for marker in landed])
+    report = json.loads(closeout("--strict", "--text", text, "--json"))
+    expect(report["summary"]["landed"] == len(landed), report)
+    expect(report["summary"]["negated"] == len(negated), report)
+    expect(report["findings"][0]["phrase"] == "待确认", report)
+    out = closeout("--text", "没有，待确认 `check later` TBD", lang="en", code=1)
+    expect("Summary" in out and "dangling=2" in out and "ignored_code=1" in out, out)
+    expect("汇总" in closeout("--lang", "zh", lang="en"), out)
+
+
+
+def check_findings(text, expected, *options):
+    report = json.loads(closeout("--json", "--text", text, *options, code=int("dangling" in expected)))
+    expect([f["classification"] for f in report["findings"]] == expected, report)
+
+
+@case
+def closeout_destinations():
+    denied = ["待确认，尚未写入任务卡。", "TBD (not tracked in inbox)", "待确认；尚未建立任务卡",
+              "待确认尚未建立任务卡", "待确认，未记录到任务卡", "待确认，没有落到任务卡",
+              "待确认没写进任务卡", "TBD not in inbox", "TBD isn't recorded in next_action",
+              "TBD is still open. `inbox` is a field name.", "TBD `inbox`", "待确认 `已写入任务卡`",
+              "TBD. Inbox is empty.", "待确认。已记录日志"]
+    check_findings("\n".join(denied), ["dangling"] * len(denied))
+    for boundary in "。！？；.!?;":
+        check_findings("待确认 任务卡" + boundary + "TBD" + boundary + "待定已记录",
+                       ["landed", "dangling", "landed"])
+    check_findings("待确认，已写入任务卡\nTBD recorded in `next_action`\n待定，不做了", ["landed"] * 3)
+
+
+@case
+def closeout_negations():
+    yes = ["没有待确认", "无剩余", "没有待确认事项", "没有任何剩余", "没有任何的待确认",
+           "No tasks remaining", "No items remaining", "nothing remaining", "none remaining",
+           "without any TBD"]
+    no = ["没有完成剩余工作", "没有处理剩余问题", "没有，待确认", "not completed remaining work",
+          "no: TBD", "no tasks TBD", "some items remaining", "no items; remaining", "`no` TBD"]
+    check_findings("\n".join(yes), ["negated"] * len(yes))
+    check_findings("\n".join(no), ["dangling"] * len(no))
+
+
+@case
+def closeout_containers():
+    check_findings("    ~~~\n\nTBD", ["dangling"])
+    check_findings("   ~~~\nTBD\n    ~~~\n待定\n~~~\n待确认", ["ignored_code"] * 2 + ["dangling"])
+    check_findings("> ~~~\n> example\n\n待确认", ["dangling"], "--include-quotes")
+    check_findings("- > TBD\n1. > later\n> > 待定", ["ignored_quote"] * 3, "--phrase", "later")
+    check_findings("- > TBD\n1. > later\n> > 待定", ["ignored_quote"] * 2)
+    check_findings("1. > TBD\n- > 待定", ["dangling"] * 2, "--include-quotes")
+    check_findings("> > ~~~\n> > TBD\n> > ~~~", ["ignored_code"], "--include-quotes")
+    check_findings("> > ~~~\n> > TBD\n> 待定", ["ignored_code", "dangling"], "--include-quotes")
+    check_findings("- ~~~\n  TBD\n  ~~~\n\n待确认", ["ignored_code", "dangling"])
+    check_findings("1. > ~~~\n   > TBD\n- 待定", ["ignored_code", "dangling"], "--include-quotes")
+    for n in range(4):
+        check_findings("\\" * n + "`TBD\\`", ["dangling" if n % 2 else "ignored_code"])
+
+
+@case
+def closeout_english():
+    check_findings("They completed the remaining work two days later.\nsee you later\nélater lateré\néTBD TBDé", [])
+    check_findings("élater lateré later", ["dangling"], "--phrase", "later")
+    check_findings("we'll revisit\nwill revisit\nrevisit later\ndeal with the example later\n"
+                   "do it later\nlater maybe\ncheck later\n中文TBD示例\nThey haven't completed the remaining work",
+                   ["dangling"] * 9)
+
+
+@case
+def closeout_streams():
+    expect(json.loads(closeout("--json", "-", "-", code=2))["exit_code"] == 2, "duplicate stdin")
+    limit = 4 * 1024 * 1024
+    expect(not json.loads(closeout("--json", data=b"x" * limit))["findings"], "size boundary")
+    expect("4 MiB" in json.loads(closeout("--json", data=b"x" * (limit + 1), code=2))["error"], "oversize")
+    if os.name != "posix":
+        return
+    for initial, eof in [(b"", False), (b"done\n", False), (b"no TBD", True)]:
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as source, os.fdopen(writer, "wb", buffering=0) as sink:
+            os.set_blocking(reader, False)
+            sink.write(initial)
+            if eof:
+                sink.close()
+            proc = subprocess.run([sys.executable, CLOSEOUT, "--json"], stdin=source,
+                                  capture_output=True, timeout=10)
+            report = json.loads(proc.stdout)
+            expect(not proc.stderr and proc.returncode == (0 if eof else 2), proc)
+            expect(report["summary"]["negated"] == 1 if eof else report["exit_code"] == 2, report)
+
+    for drain in (True, False):
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as source, os.fdopen(writer, "wb") as sink:
+            os.set_blocking(writer, False)
+            with subprocess.Popen([sys.executable, CLOSEOUT, "--json", "--text", "no TBD\n" * 1000],
+                                  stdout=sink, stderr=subprocess.PIPE) as proc:
+                sink.close()
+                if drain:
+                    time.sleep(0.2)
+                    report = json.loads(source.read())
+                    expect(len(report["findings"]) == report["summary"]["negated"] == 1000, report["summary"])
+                _, err = proc.communicate(timeout=10)
+                if drain:
+                    expect(proc.returncode == 0 and not err, err)
+                else:
+                    expect(proc.returncode == 2 and b"output stalled" in err and b"Traceback" not in err, err)
+
+
+@case
+def closeout_filenames():
+    home = Path(TMP) / "option-files"
+    home.mkdir()
+    for name in ("--help", "--text=TBD", "--json"):
+        report = json.loads(closeout("--json", "--", name, cwd=home, code=2))
+        expect(name in report["error"] and report["exit_code"] == 2, report)
+        expect(not closeout("--", name, cwd=home, code=2), name)
+        (home / name).write_text("Synthetic example")
+        expect(json.loads(closeout("--json", "--", name, cwd=home))["inputs"] == [name], name)
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(home / "fifo")
+        expect("regular file" in json.loads(closeout("--json", "fifo", cwd=home, code=2))["error"], home)
+
+
+@case
+def closeout_safe_output():
+    controls = "\x01\x1b\x7f\x9b\u202e\u2066\u200b"
+    name = controls + "file"
+    proc = subprocess.run([sys.executable, CLOSEOUT, name], cwd=TMP, capture_output=True, timeout=10)
+    expect(proc.returncode == 2 and not proc.stdout, proc)
+    (Path(TMP) / name).write_text("TBD " + controls + "示例")
+    out = closeout("--phrase", controls, name, code=1)
+    for value in (out, proc.stderr.decode()):
+        for c in controls:
+            expect(c not in value and ascii(c)[1:-1] in value, repr(value))
+    expect("示例" in out and "TBD" in out, out)
+    for token in ('Bearer "SYNTHETIC"', "Bearer 'SYNTHETIC'", "sk-" + "SYNTHETIC" * 2):
+        for options in ([], ["--json"]):
+            out = closeout("--phrase", token, "--text", "TBD Authorization: " + token, *options, code=1)
+            expect("SYNTHETIC" not in out and "TBD" in out and "***" in out, out)
+            if options:
+                report = json.loads(out)
+                expect(report["findings"][-1]["phrase"] == report["phrases"][-1] == "*" * len(token), out)
+
+
+@case
+def closeout_read_only():
+    import hashlib
+
+    home = Path(TMP) / "closeout"
+    home.mkdir()
+    (home / "a").write_bytes(b"Remaining in inbox")
+    (home / "b").write_bytes("合成示例\n回头再说".encode())
+    (home / "alias").symlink_to("b")
+
+    def snapshot():
+        return {p.name: (p.lstat().st_mode, p.lstat().st_ino, os.readlink(p) if p.is_symlink() else None,
+                         hashlib.sha256(p.read_bytes()).digest()) for p in home.iterdir()}
+
+    before = snapshot()
+    report = json.loads(closeout("a", "--json", "alias", "-", data=b"no TBD", cwd=home, code=1))
+    expect(snapshot() == before, home)
+    expect(report["inputs"] == ["a", "alias", "-"], report)
+    expect([(f["input"], f["line"]) for f in report["findings"]] == [("a", 1), ("alias", 2), ("-", 1)], report)
+    (home / "broken").symlink_to("absent")
+    (home / "invalid").write_bytes(b"\xff")
+    (home / "large").write_bytes(b"x" * (4 * 1024 * 1024 + 1))
+    for name in ("absent", "invalid", "broken", "large", "."):
+        report = json.loads(closeout("--json", "a", name, code=2, cwd=home))
+        expect(report["error"] and report["exit_code"] == 2, report)
+    closeout("-", data=b"\xff", code=2)
+    closeout("--phrase", " ", code=2)
+    closeout("--unknown", code=2)
+
+
+@case
+def closeout_redaction_and_help():
+    for token in ("sk-" + "x" * 160, "ghp_" + "x" * 20, "AKIA" + "X" * 16,
+                  "Bearer " + "x" * 20, "-----BEGIN " + "RSA PRIVATE KEY-----"):
+        report = json.loads(closeout("--json", "--text", token + " TBD", code=1))
+        excerpt = report["findings"][0]["excerpt"]
+        expect(token[-10:] not in excerpt and "TBD" in excerpt and len(excerpt) <= 120, excerpt)
+    expect("--phrase" in closeout("--help"), "missing help")
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb") as pipe:
+        proc = subprocess.run([sys.executable, CLOSEOUT, "--text", "TBD"], cwd=TMP,
+                              stdout=pipe, stderr=subprocess.PIPE, timeout=10)
+        expect(proc.returncode == 1 and not proc.stderr, proc)
+    if os.name == "posix":
+        env = dict(os.environ, TERM="xterm")
+        env.pop("NO_COLOR", None)
+        for arg in ("--help", "--text=TBD", "--text=done"):
+            proc = subprocess.run(["bash", "-c", 'exec "$@" >&-', "bash", sys.executable, CLOSEOUT, arg],
+                                  cwd=TMP, env=env, capture_output=True, timeout=10)
+            expect(proc.returncode == 2 and b"output stream unavailable" in proc.stderr, proc)
+
+
 def main():
     global TMP
     with tempfile.TemporaryDirectory() as tmp:
