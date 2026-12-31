@@ -95,6 +95,33 @@ python3 scripts/opc.py audit demo-company --fail-on-warnings
 - The first role owns `tasks/first-milestone.json` and assigns it to `worker-a`. Customize it with `--starter-task-id`, `--starter-task-title`, `--starter-task-owner` (a configured role) and `--worker`. Use `--now 2026-01-02T03:04:05Z` to fix the update time, which defaults to current UTC. With `--no-starter-task`, both `tasks/` and `receipts/` start empty. This option conflicts with `--worker`, `--starter-task-id`, `--starter-task-title`, `--starter-task-owner` and `--now`.
 - Output defaults to Markdown. Use `--format text` for plain text or either `init --json` or `--json init` for a single JSON line with file details and self-check results. All initialization errors exit `1` with messages starting with `OPC_INIT_ERROR`.
 
+## Tasks and receipts
+
+Continue with the initialized `demo-company` above. The company, tasks, artifacts, receipts and timestamps are synthetic. All four actions default to a preview without creating files or directories. `add` and `receipt` show the destination and JSON. `update` and `failover` show a unified diff. The first command previews the change and the second writes it with `--apply`. Omit `--apply` to preview any later change first.
+
+```bash
+python3 scripts/opc.py task add demo-company --id report --owner research --next-action "Draft report" --worker worker-a --claim --now 2026-01-02T04:00:00Z
+python3 scripts/opc.py task add demo-company --id report --owner research --next-action "Draft report" --worker worker-a --claim --now 2026-01-02T04:00:00Z --apply
+python3 scripts/opc.py --json task update demo-company report --add-artifact report.md --downstream-requires-ack --apply
+python3 scripts/opc.py task failover demo-company report --to-worker worker-b --claim --next-action "Check references" --apply
+python3 scripts/opc.py task receipt demo-company report --receipt-id review-a --worker worker-b --outcome completed --artifact report.md --validation "References checked" --owner-writeback --downstream-ack '{"status":"ADOPTED"}' --apply --json
+python3 scripts/opc.py verify --task demo-company/tasks/report.json --receipt demo-company/receipts/review-a.json
+python3 scripts/opc.py task update demo-company report --release-claim --status archived --apply
+```
+
+- `add` requires a declared owner role with a matching definition. Tasks default to `active`. Claiming requires `--worker`. Task and receipt IDs must match `[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}`. Creation checks both filenames and IDs inside records. Task lookup requires exactly one matching ID inside the files.
+- `update` preserves the task ID and owner. Use `--claim-by` to claim a task and `--release-claim` before or during archival. Repeat `--add-artifact`, `--remove-artifact`, `--add-hard-gate` and `--clear-hard-gate` as needed. Set a decision gate with `--decision-gate '{"schema_version":1,"gate_id":"check","kind":"human_approval","status":"OPEN"}'` and remove it with `--clear-decision-gate`.
+- `failover` switches the primary worker while preserving the task ID, owner and artifacts. It releases the claim by default. Pass `--claim` to assign the claim to the new worker.
+- `receipt` creates only a receipt. Outcomes are `blocked`, `partial`, `negative_result` and `completed`. Completion requires an artifact, a validation note and explicit `--owner-writeback`. A semantic ACK is required only for `completed` receipts when the task has `downstream_requires_ack: true`. In that case, set `status` in the `--downstream-ack` object to `ADOPTED`, `REJECTED`, `DEFERRED` or `DUPLICATE`. These checks cover declarations only, like default `verify`. Archive the task separately.
+- Enabling `--downstream-requires-ack` checks all existing `completed` receipts for this task. If any fails declaration checks, `ack_policy_breaks_existing_receipt` names the file and stops the update before preview or write.
+- When both are set, the claimant and primary worker must match. To clear a claimed worker, include `--release-claim`. Otherwise the update fails with `claim_worker_mismatch`. To repair an `invalid_decision_gate`, replace or clear it in the same update.
+- Additions of artifacts and hard gates ignore duplicates. Missing removal targets give `artifact_not_found` or `hard_gate_not_found`. Updates with no mutation flags (`no_mutation`) or no effective change (`no_effective_change`) leave `updated_at` untouched. New titles and list entries must be nonblank. Existing empty strings can stay or be repaired with `--title`, `--remove-artifact ""` or `--clear-hard-gate ""`.
+- Tasks and receipts share the `handoff` limit of 64 nested objects or arrays, counting the root (`nesting_too_deep`).
+
+`task` follows the POSIX path and permission requirements of `init` and refuses symlinks. Writes create missing directories as needed (`0700`) and publish JSON atomically (`0600`). Set an ISO timestamp with `--now` or use the default current UTC time. Both `--json task …` and `task … --json` return one JSON object with `action`, `mode`, `applied`, `path` and either `task` or `receipt` on success.
+
+`init` and `task` sync the parent directory after creating a directory or publishing a file where the filesystem supports it. A `directory_sync_failed` error can occur after replacement. Unavailable stdout at startup stops the command before writing. If output fails later (`stdout_unavailable`, exit 1), the change may already be on disk. Check the file before retrying either failure.
+
 ## Daily company brief
 
 `brief` generates a Markdown standup with attention items, owner and worker workloads, and next actions. The tasks and timestamps below are synthetic.

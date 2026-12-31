@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 from __future__ import annotations
+import difflib
+import errno
+import select
 import argparse, hashlib, json, math, os, re, secrets, shlex, stat, sys
 from collections import Counter
 from contextlib import ExitStack
@@ -41,16 +44,42 @@ def read_json(path, label, *, require_object=True):
     return value
 
 
+def output_error():
+    # Avoid a second flush of buffered output during interpreter shutdown.
+    sys.stdout = None
+    try:
+        if sys.stderr is not None:
+            print("OPC_OUTPUT_ERROR stdout_unavailable", file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+    return 1
+
+
+def check_stdout():
+    if sys.stdout is None or sys.stdout.closed or not sys.stdout.writable():
+        raise OSError("stdout_unavailable")
+    sys.stdout.flush()
+    if hasattr(select, "poll") and sys.stdout is sys.__stdout__:
+        poller = select.poll()
+        poller.register(sys.stdout, 0)
+        if poller.poll(0):  # POLLERR, POLLHUP or POLLNVAL
+            raise OSError("stdout_unavailable")
+
+
 def emit(args, code, messages, **details):
     if args.json:
-        print(json.dumps(dict(command=args.cmd, ok=code == 0, exit_code=code,
-                              messages=messages, **details), allow_nan=False))
-    else:
+        messages = [json.dumps(dict(command=args.cmd, ok=code == 0, exit_code=code,
+                                    messages=messages, **details), allow_nan=False)]
+    try:
+        check_stdout()
         encoding = sys.stdout.encoding or "utf-8"
         for message in messages:
             print(message.encode(encoding, "backslashreplace").decode(encoding))
-        if details.get("scope") == "declarations_only":
+        sys.stdout.flush()
+        if not args.json and details.get("scope") == "declarations_only":
             print("OPC_VERIFY_SCOPE declarations_only", file=sys.stderr)
+    except (OSError, ValueError):
+        return output_error()
     return code
 
 
@@ -1278,6 +1307,14 @@ class HandoffRedactor:
         return value
 
 
+def check_depth(value, depth=1):
+    if isinstance(value, (list, dict)):
+        if depth > 64:
+            raise InputError("nesting_too_deep")
+        for child in value.values() if isinstance(value, dict) else value:
+            check_depth(child, depth + 1)
+
+
 def handoff_json(path, label, **kwargs):
     try:
         record = read_json(path, label, **kwargs)
@@ -1286,14 +1323,7 @@ def handoff_json(path, label, **kwargs):
             raise InputError("nesting_too_deep") from None
         raise
 
-    def check_depth(value, depth):
-        if isinstance(value, (list, dict)):
-            if depth > 64:
-                raise InputError("nesting_too_deep")
-            for child in value.values() if isinstance(value, dict) else value:
-                check_depth(child, depth + 1)
-
-    check_depth(record, 1)
+    check_depth(record)
     return record
 
 
@@ -1535,14 +1565,19 @@ def cmd_handoff(args):
         return reject(args, [type(exc).__name__])
 
 
-def cmd_failover(args):
-    before = read_json(args.before, "before_")
-    after = read_json(args.after, "after_")
+def failover_errors(before, after):
     errors = []
     if before.get("id") != after.get("id"): errors.append("task_id_changed")
     if before.get("owner") != after.get("owner"): errors.append("owner_changed")
     if before.get("artifacts") != after.get("artifacts"): errors.append("artifacts_changed_during_failover")
     if before.get("primary_worker") == after.get("primary_worker"): errors.append("worker_not_changed")
+    return errors
+
+
+def cmd_failover(args):
+    before = read_json(args.before, "before_")
+    after = read_json(args.after, "after_")
+    errors = failover_errors(before, after)
     if errors:
         return reject(args, errors)
     return emit(args, 0, [f"OPC_FAILOVER_PASS task={before.get('id')} from={before.get('primary_worker')} to={after.get('primary_worker')}"])
@@ -1567,6 +1602,7 @@ def cmd_continuation(args):
         return reject(args, errors)
     return emit(args, 0, [f"OPC_CONTINUATION_PASS task={after.get('canonical_task_id')} scope={after.get('scope_id')} work_continuing={str(bool(after.get('work_continuing'))).lower()}"])
 
+ID_PATTERN = r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}"
 INIT_ROLES = {
     "ops": ("Operations", ["Coordinate work", "Check acceptance criteria"]),
     "product": ("Product", ["Define milestones", "Test deliverables"]),
@@ -1586,8 +1622,7 @@ def init_files(args, target):
     if org_id is None:
         org_id = re.sub("[^a-z0-9_-]+", "-", target.name.lower())[:64].strip("-_") or "company"
     roles = args.roles.split(",")
-    id_pattern = r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}"
-    if not re.fullmatch(id_pattern, org_id):
+    if not re.fullmatch(ID_PATTERN, org_id):
         raise InputError("invalid_org_id")
     if not all(re.fullmatch("[a-z0-9][a-z0-9_-]{0,63}", key) for key in roles):
         raise InputError("invalid_role")
@@ -1612,7 +1647,7 @@ def init_files(args, target):
             args.starter_task_id = "first-milestone"
         if args.starter_task_title is None:
             args.starter_task_title = "First company milestone"
-        if not re.fullmatch(id_pattern, args.starter_task_id):
+        if not re.fullmatch(ID_PATTERN, args.starter_task_id):
             raise InputError("invalid_starter_task_id")
         owner = roles[0] if args.starter_task_owner is None else args.starter_task_owner
         if owner not in roles:
@@ -1642,57 +1677,82 @@ def init_files(args, target):
     return org, files
 
 
-def write_init_file(directory, name, data, rollback):
-    # Publish the finished file without replacing a concurrent writer's entry.
+def sync_directory(directory):
+    # open_dir pins a readable directory descriptor until the handles stack exits.
+    try:
+        os.fsync(directory)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EPERM):
+            raise InputError("directory_sync_failed") from exc
+
+
+def write_record(directory, name, data, rollback, previous=None):
     temporary = ".opc-" + secrets.token_hex(16)
     fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
     try:
         with os.fdopen(fd, "wb") as stream:
             os.fchmod(fd, 0o600)
             stream.write(data)
-        os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
-        rollback.callback(os.unlink, name, dir_fd=directory)
+            stream.flush()
+            os.fsync(fd)
+            info = os.fstat(fd)
+        if not os.path.samestat(info, os.stat(temporary, dir_fd=directory, follow_symlinks=False)):
+            raise InputError("temporary_changed")
+        if previous is None:
+            # link publishes atomically and fails if a competing creator won.
+            os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+            rollback.callback(os.unlink, name, dir_fd=directory)
+        else:
+            current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if not os.path.samestat(previous, current) or previous.st_ctime_ns != current.st_ctime_ns:
+                raise InputError("task_changed")
+            os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+            temporary = None
     finally:
-        os.unlink(temporary, dir_fd=directory)
+        if temporary is not None:
+            os.unlink(temporary, dir_fd=directory)
+    sync_directory(directory)
+
+
+def open_dir(handles, parent, name):
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    handles.callback(os.close, fd)
+    return fd
+
+
+def create_dir(handles, rollback, parent, name):
+    mask = os.umask(0o077)
+    try:
+        os.mkdir(name, 0o700, dir_fd=parent)
+    finally:
+        os.umask(mask)
+    rollback.callback(os.rmdir, name, dir_fd=parent)
+    sync_directory(parent)
+    return open_dir(handles, parent, name)
 
 
 def init_workspace(target, files, apply):
     # Pin each directory so a path swap cannot redirect writes through a link.
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     with ExitStack() as handles, ExitStack() as rollback:
-        def open_dir(parent, name):
-            fd = os.open(name, flags, dir_fd=parent)
-            handles.callback(os.close, fd)
-            return fd
-
-        def create_dir(parent, name):
-            mask = os.umask(0o077)
-            try:
-                os.mkdir(name, 0o700, dir_fd=parent)
-            finally:
-                os.umask(mask)
-            rollback.callback(os.rmdir, name, dir_fd=parent)
-            return open_dir(parent, name)
-
-        current = open_dir(None, target.anchor)
+        current = open_dir(handles, None, target.anchor)
         for index, part in enumerate(target.parts[1:], 1):
             try:
-                current = open_dir(current, part)
+                current = open_dir(handles, current, part)
             except FileNotFoundError:
                 if ".." in target.parts[index:]:
                     raise InputError("missing_parent_before_dotdot") from None
                 if not apply:
                     return
-                current = create_dir(current, part)
+                current = create_dir(handles, rollback, current, part)
         if os.listdir(current):
             raise InputError("target_not_empty")
         if not apply:
             return
-        tasks = create_dir(current, "tasks")
-        create_dir(current, "receipts")
+        tasks = create_dir(handles, rollback, current, "tasks")
+        create_dir(handles, rollback, current, "receipts")
         for path, data in files.items():
             folder, _, name = path.rpartition("/")
-            write_init_file(tasks if folder else current, name, data, rollback)
+            write_record(tasks if folder else current, name, data, rollback)
         rollback.pop_all()
 
 
@@ -1760,6 +1820,336 @@ def cmd_init(args):
     return emit(args, 0, messages, init=result)
 
 
+def task_parsers(sp):
+    parent = sp.add_parser("task", allow_abbrev=False, description="Preview or apply task and receipt changes.")
+    actions = parent.add_subparsers(dest="action", required=True)
+
+    def action(name, help_text):
+        p = actions.add_parser(name, allow_abbrev=False, help=help_text)
+        p.add_argument("company")
+        if name != "add":
+            p.add_argument("task_id")
+        p.add_argument("--now", metavar="ISO")
+        p.add_argument("--apply", action="store_true", help="write changes (default: dry-run)")
+        p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        p.set_defaults(fn=cmd_task)
+        return p
+
+    add = action("add", "Create a task for a declared owner.")
+    add.add_argument("--id", dest="task_id", required=True)
+    add.add_argument("--owner", required=True)
+    add.add_argument("--next-action", required=True)
+    add.add_argument("--title")
+    add.add_argument("--worker")
+    add.add_argument("--status", choices=STATUS_ORDER[:-1], default="active")
+    add.add_argument("--claim", action="store_true")
+    add.add_argument("--artifact", action="append", default=[])
+    add.add_argument("--hard-gate", action="append", default=[])
+    add.add_argument("--decision-gate", metavar="JSON")
+    add.add_argument("--downstream-requires-ack", action="store_true")
+
+    update = action("update", "Edit a task while preserving its ID and owner.")
+    update.add_argument("--status", choices=STATUS_ORDER)
+    update.add_argument("--next-action")
+    update.add_argument("--title")
+    for flag, clear in (("worker", "clear-worker"), ("claim-by", "release-claim"),
+                        ("decision-gate", "clear-decision-gate")):
+        group = update.add_mutually_exclusive_group()
+        group.add_argument("--" + flag)
+        group.add_argument("--" + clear, action="store_true")
+    for flag in ("add-artifact", "remove-artifact", "add-hard-gate", "clear-hard-gate"):
+        update.add_argument("--" + flag, action="append", default=[])
+    ack = update.add_mutually_exclusive_group()
+    ack.add_argument("--downstream-requires-ack", action="store_true", default=None)
+    ack.add_argument("--no-downstream-requires-ack", dest="downstream_requires_ack", action="store_false")
+
+    failover = action("failover", "Switch workers without changing task artifacts.")
+    failover.add_argument("--to-worker", required=True)
+    failover.add_argument("--claim", action="store_true")
+    failover.add_argument("--next-action")
+
+    receipt = action("receipt", "Record a result after checking its declarations.")
+    receipt.add_argument("--receipt-id", required=True)
+    receipt.add_argument("--worker", required=True)
+    receipt.add_argument("--outcome", required=True, choices=("completed", "blocked", "negative_result", "partial"))
+    receipt.add_argument("--artifact", action="append", default=[])
+    receipt.add_argument("--validation", action="append", default=[])
+    writeback = receipt.add_mutually_exclusive_group()
+    writeback.add_argument("--owner-writeback", action="store_true")
+    writeback.add_argument("--no-owner-writeback", dest="owner_writeback", action="store_false")
+    receipt.add_argument("--downstream-ack", metavar="JSON")
+
+
+def task_json(raw, label):
+    try:
+        return json.loads(raw, parse_constant=reject_json_constant)
+    except RecursionError:
+        raise InputError("nesting_too_deep") from None
+    except ValueError:
+        raise InputError("invalid_json:" + label) from None
+
+
+def read_record(directory, name, expected=dict):
+    info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    check_json_file(info, review_line(name) + ":")
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        check_json_file(info, review_line(name) + ":")
+        data = stream.read(JSON_LIMIT + 1)
+    if len(data) > JSON_LIMIT:
+        raise InputError("too_large")
+    raw = data.decode("utf-8")
+    record = task_json(raw, review_line(name))
+    if not isinstance(record, expected):
+        raise InputError("invalid_record:" + review_line(name))
+    return record, raw, info
+
+
+def find_record(directory, key, identifier, create):
+    name = identifier + ".json"
+    label = "task" if key == "id" else "receipt"
+    match = None
+    for filename in sorted(os.listdir(directory)) if directory is not None else ():
+        if not filename.endswith(".json"):
+            continue
+        if create and filename == name:
+            raise InputError("duplicate_" + label + "_id")
+        record, raw, info = read_record(directory, filename)
+        if record.get(key) == identifier:
+            if create or match is not None:
+                raise InputError("duplicate_" + label + "_id")
+            match = filename, record, raw, info
+    if create:
+        return name, None, None, None
+    if match is None:
+        raise InputError("task_not_found")
+    return match
+
+
+def require_text(value, label):
+    if not nonblank_string(value) or not value.isprintable():
+        raise InputError("invalid_" + label)
+
+
+def decision_gate(raw):
+    if raw is None:
+        return None
+    gate = task_json(raw, "decision_gate")
+    validate_decision_gate_object(gate)
+    return gate
+
+
+def validate_decision_gate_object(gate):
+    if (not isinstance(gate, dict) or not version_one(gate)
+            or gate.keys() - {"schema_version", "gate_id", "kind", "status", "evidence"}
+            or not nonblank_string(gate.get("gate_id"))
+            or gate.get("kind") not in ("human_approval", "account", "funds", "publish", "production", "unknown")
+            or gate.get("status") not in ("OPEN", "PASS", "BLOCKED", "UNKNOWN")
+            or not string_list(gate.get("evidence", []))):
+        raise InputError("invalid_decision_gate")
+
+
+def update_fields(args, before, stamp):
+    changes = {key: getattr(args, key) for key in ("status", "title", "next_action", "downstream_requires_ack")
+               if getattr(args, key) is not None}
+    if args.worker is not None or args.clear_worker:
+        changes["primary_worker"] = args.worker
+    if args.claim_by is not None or args.release_claim:
+        changes.update(claimed_by=args.claim_by, claimed_at=None if args.release_claim else stamp)
+    if args.decision_gate is not None or args.clear_decision_gate:
+        changes["decision_gate"] = decision_gate(args.decision_gate)
+    for key, additions, removals in (("artifacts", args.add_artifact, args.remove_artifact),
+                                     ("hard_gates_pending", args.add_hard_gate, args.clear_hard_gate)):
+        if additions or removals:
+            for item in additions:
+                require_text(item, key)
+            if set(additions).intersection(removals):
+                raise InputError("conflicting_" + key)
+            existing = before.get(key, [])
+            if not string_list(existing):
+                raise InputError("invalid_" + key)
+            if set(removals).difference(existing):
+                raise InputError("artifact_not_found" if key == "artifacts" else "hard_gate_not_found")
+            kept = [item for item in existing if item not in removals]
+            changes[key] = kept + [item for item in dict.fromkeys(additions) if item not in kept]
+    if not changes:
+        raise InputError("no_mutation")
+    after = dict(before, **changes)
+    worker, claimant = after.get("primary_worker"), after.get("claimed_by")
+    if claimant is not None and (args.clear_worker or (worker is not None and claimant != worker)):
+        raise InputError("claim_worker_mismatch")
+    defaults = {"downstream_requires_ack": False}
+    if all(value == before.get(key, defaults.get(key)) for key, value in changes.items()):
+        raise InputError("no_effective_change")
+    after["updated_at"] = stamp
+    return after
+
+
+def build_task(args, before, stamp):
+    for key in ("owner", "title", "worker", "claim_by", "to_worker", "next_action"):
+        value = getattr(args, key, None)
+        if value is not None:
+            require_text(value, key)
+    if args.action == "add":
+        for key in ("artifact", "hard_gate"):
+            for item in getattr(args, key):
+                require_text(item, key)
+        if args.claim and args.worker is None:
+            raise InputError("claim_requires_worker")
+        task = dict(schema_version=1, id=args.task_id, status=args.status, owner=args.owner,
+                    primary_worker=args.worker, claimed_by=args.worker if args.claim else None,
+                    claimed_at=stamp if args.claim else None, next_action=args.next_action, updated_at=stamp,
+                    artifacts=list(dict.fromkeys(args.artifact)),
+                    hard_gates_pending=list(dict.fromkeys(args.hard_gate)),
+                    decision_gate=decision_gate(args.decision_gate), downstream_requires_ack=args.downstream_requires_ack)
+        if args.title is not None:
+            task["title"] = args.title
+        return task
+    if args.action == "update":
+        return update_fields(args, before, stamp)
+    if before.get("primary_worker") == args.to_worker:
+        raise InputError("same_worker")
+    after = dict(before, primary_worker=args.to_worker, updated_at=stamp,
+                 claimed_by=args.to_worker if args.claim else None, claimed_at=stamp if args.claim else None)
+    if args.next_action is not None:
+        after["next_action"] = args.next_action
+    errors = failover_errors(before, after)
+    if errors:
+        raise InputError(errors[0])
+    return after
+
+
+def lint_receipt(receipt):
+    if not valid_receipt_fields(receipt) or review_timestamp(receipt.get("created_at")) is None:
+        return ["invalid_receipt_schema"]
+    return []
+
+
+def build_receipt(args, stamp):
+    require_text(args.worker, "worker")
+    for field in ("artifact", "validation"):
+        for value in getattr(args, field):
+            require_text(value, field)
+    receipt = dict(schema_version=1, receipt_id=args.receipt_id, task_id=args.task_id, worker=args.worker,
+                   outcome=args.outcome, artifacts=args.artifact, validation=args.validation,
+                   owner_writeback=args.owner_writeback, created_at=stamp)
+    if args.downstream_ack is not None:
+        receipt["downstream_ack"] = task_json(args.downstream_ack, "downstream_ack")
+    return receipt
+
+
+def check_task_record(task, name, known, now):
+    def check(severity, code, *details):
+        if severity == "error":
+            raise InputError(code)
+
+    check_depth(task)
+    if task.get("decision_gate") is not None:
+        validate_decision_gate_object(task["decision_gate"])
+    errors = lint_task(task)
+    if errors:
+        raise InputError(errors[0])
+    audit_task(task, name, known, now, 0, check)
+
+
+def check_ack_policy(directory, task):
+    if directory is None:
+        return
+    for filename in sorted(os.listdir(directory)):
+        if filename.endswith(".json"):
+            receipt, _, _ = read_record(directory, filename)
+            if (receipt.get("task_id") == task["id"] and receipt.get("outcome") == "completed"
+                    and declaration_errors(task, receipt)):
+                raise InputError("ack_policy_breaks_existing_receipt:" + review_line(filename))
+
+
+def task_workspace(args, handles):
+    def invalid_definition(severity, code, *details):
+        raise InputError(code)
+
+    if not args.company:
+        raise InputError("missing_company")
+    target = Path.cwd() / args.company
+    company = None
+    for part in target.parts:
+        company = open_dir(handles, company, part)
+    org = read_record(company, "organization.json")[0]
+    roles = read_record(company, "roles.json", list)[0]
+    _, known, _ = audit_definitions(org, roles, invalid_definition)
+    return company, known
+
+
+def optional_dir(handles, company, folder):
+    try:
+        return open_dir(handles, company, folder)
+    except FileNotFoundError:
+        return None
+
+
+def task_change(args, handles):
+    now = datetime.now(timezone.utc).replace(microsecond=0) if args.now is None else review_timestamp(args.now)
+    if now is None:
+        raise InputError("invalid_now")
+    stamp = now.isoformat().replace("+00:00", "Z")
+    for field in ("task_id", "receipt_id"):
+        if hasattr(args, field) and not re.fullmatch(ID_PATTERN, getattr(args, field)):
+            raise InputError("invalid_" + field)
+    company, known = task_workspace(args, handles)
+    folder = "tasks"
+    directory = optional_dir(handles, company, folder)
+    name, before, raw, previous = find_record(directory, "id", args.task_id, args.action == "add")
+    if args.action == "receipt":
+        check_task_record(before, name, known, now)
+        folder = "receipts"
+        directory = optional_dir(handles, company, folder)
+        name, _, raw, previous = find_record(directory, "receipt_id", args.receipt_id, True)
+        record = build_receipt(args, stamp)
+        check_depth(record)
+        errors = lint_receipt(record) + declaration_errors(before, record)
+        if errors:
+            return reject(args, errors)
+    else:
+        record = build_task(args, before, stamp)
+        check_task_record(record, name, known, now)
+        if (args.action == "update" and args.downstream_requires_ack
+                and not before.get("downstream_requires_ack", False)):
+            check_ack_policy(optional_dir(handles, company, "receipts"), record)
+    content = json.dumps(record, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    data = content.encode("utf-8")
+    if len(data) > JSON_LIMIT:
+        raise InputError("too_large")
+    path = Path(args.company) / folder / name
+    display = init_path(path, False)
+    mode = "apply" if args.apply else "dry-run"
+    messages = [f"OPC task {args.action} mode={mode} path={display}"]
+    if args.apply:
+        with ExitStack() as rollback:
+            if directory is None:
+                directory = create_dir(handles, rollback, company, folder)
+            write_record(directory, name, data, rollback, previous)
+            rollback.pop_all()
+    elif raw is None:
+        messages.extend(content.removesuffix("\n").split("\n"))
+    else:
+        messages.extend(difflib.unified_diff(raw.removesuffix("\n").split("\n"),
+                                             content.removesuffix("\n").split("\n"),
+                                             fromfile=display, tofile=display, lineterm=""))
+    return emit(args, 0, messages, action=args.action, mode=mode, applied=args.apply,
+                path=str(path), **{"receipt" if args.action == "receipt" else "task": record})
+
+
+def cmd_task(args):
+    require_init_platform()
+    try:
+        with ExitStack() as handles:
+            return task_change(args, handles)
+    except OSError as exc:
+        raise InputError(f"workspace:{exc.strerror or type(exc).__name__}") from None
+    except (ValueError, RecursionError):
+        raise InputError("invalid_json") from None
+
+
 class UsageError(Exception):
     pass
 
@@ -1772,6 +2162,11 @@ def json_requested(argv):
 
 
 class Parser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        if sys.version_info >= (3, 14):
+            kwargs["color"] = False
+        super().__init__(*args, **kwargs)
+
     def error(self, message):
         if sys.argv[1:2] == ["handoff"]:
             # argparse interpolates arbitrary raw or repr-escaped argv into errors.
@@ -1808,8 +2203,10 @@ def parse_args():
     p.add_argument("--fail-on-issues", action="store_true", help="exit 1 on receipt issues")
     p.set_defaults(fn=cmd_review)
     argv = sys.argv[1:]
-    if argv[:2] in (["--json", "audit"], ["--json", "init"]):
+    if argv[:2] in (["--json", "audit"], ["--json", "init"], ["--json", "task"]):
         argv[:2] = [argv[1], "--json"]
+    if not argv or argv[0] in ("task", "-h", "--help"):
+        task_parsers(sp)
     if not argv or argv[0] in ("init", "-h", "--help"):
         p = sp.add_parser("init", allow_abbrev=False, description="Preview or create a company workspace.")
         p.add_argument("target_dir")
@@ -1860,7 +2257,7 @@ def parse_args():
     p.set_defaults(fn=cmd_portfolio)
     for parser in sp.choices.values():
         parser.add_argument("--json", action="store_true", help="print one JSON result on stdout")
-    if argv[:1] == ["init"]:
+    if argv[:1] in (["init"], ["task"]):
         return ap.parse_args(argv)
     if argv[:1] == ["portfolio"] or argv[:2] == ["--json", "portfolio"]:
         leading_json = argv[0] == "--json"
@@ -1896,6 +2293,10 @@ def parse_args():
 
 
 def main():
+    try:
+        check_stdout()
+    except (OSError, ValueError):
+        raise SystemExit(output_error())
     argv = sys.argv[1:]
     command = next((arg for arg in argv if not arg.startswith("-")), None)
     args = argparse.Namespace(cmd=command, json=json_requested(argv))

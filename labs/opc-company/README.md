@@ -95,6 +95,33 @@ python3 scripts/opc.py audit demo-company --fail-on-warnings
 - 默认首个角色负责 `tasks/first-milestone.json`，执行者为 `worker-a`。可用 `--starter-task-id`、`--starter-task-title`、`--starter-task-owner` 和 `--worker` 调整。负责人须在角色列表中。`--now 2026-01-02T03:04:05Z` 可固定更新时间，默认取当前 UTC 时间。加 `--no-starter-task` 可让 `tasks/` 和 `receipts/` 都为空。该选项不能与 `--worker`、`--starter-task-id`、`--starter-task-title`、`--starter-task-owner` 或 `--now` 同用。
 - 默认输出 Markdown。`--format text` 输出纯文本，`init --json` 和 `--json init` 均输出单行 JSON，含文件清单和自检结果。所有初始化错误均返回 `1`，消息以 `OPC_INIT_ERROR` 开头。
 
+## 任务与回执 task
+
+沿用上面初始化的 `demo-company`。公司、任务、产物、回执和时间均为合成示例。四个操作默认只预览，不创建文件或目录。`add` 和 `receipt` 显示目标路径和 JSON，`update` 和 `failover` 显示统一差异。第一条命令预览，第二条加 `--apply` 才写入。后续命令也可去掉 `--apply` 先检查。
+
+```bash
+python3 scripts/opc.py task add demo-company --id report --owner research --next-action "Draft report" --worker worker-a --claim --now 2026-01-02T04:00:00Z
+python3 scripts/opc.py task add demo-company --id report --owner research --next-action "Draft report" --worker worker-a --claim --now 2026-01-02T04:00:00Z --apply
+python3 scripts/opc.py --json task update demo-company report --add-artifact report.md --downstream-requires-ack --apply
+python3 scripts/opc.py task failover demo-company report --to-worker worker-b --claim --next-action "Check references" --apply
+python3 scripts/opc.py task receipt demo-company report --receipt-id review-a --worker worker-b --outcome completed --artifact report.md --validation "References checked" --owner-writeback --downstream-ack '{"status":"ADOPTED"}' --apply --json
+python3 scripts/opc.py verify --task demo-company/tasks/report.json --receipt demo-company/receipts/review-a.json
+python3 scripts/opc.py task update demo-company report --release-claim --status archived --apply
+```
+
+- `add` 的 Owner 必须是已声明且有定义的角色。任务默认为 `active`，加 `--claim` 时必须指定 `--worker`。任务和回执 ID 均匹配 `[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}`。创建时检查文件名和记录内的 ID。查找任务时按文件内的 ID 精确匹配，重复时拒绝操作。
+- `update` 保留任务 ID 和 Owner。用 `--claim-by` 认领，归档前或归档时用 `--release-claim` 释放。可重复使用 `--add-artifact`、`--remove-artifact`、`--add-hard-gate` 和 `--clear-hard-gate`。决策门示例为 `--decision-gate '{"schema_version":1,"gate_id":"check","kind":"human_approval","status":"OPEN"}'`，用 `--clear-decision-gate` 清除。
+- `failover` 更换主 Worker，保留任务 ID、Owner 和产物。默认释放认领，加 `--claim` 则由新 Worker 认领。
+- `receipt` 只新增回执。结果可为 `blocked`、`partial`、`negative_result` 或 `completed`。完成声明须提供产物、验证说明和显式的 `--owner-writeback`。仅当回执结果为 `completed` 且任务设置了 `downstream_requires_ack: true` 时，`--downstream-ack` 对象的 `status` 须为 `ADOPTED`、`REJECTED`、`DEFERRED` 或 `DUPLICATE`。这些检查与默认 `verify` 一致，只检查声明。归档须单独执行。
+- 启用 `--downstream-requires-ack` 时会检查该任务已有的全部 `completed` 回执。任一回执未通过声明检查，命令会在预览或写入前以 `ack_policy_breaks_existing_receipt` 拒绝更新并指出文件名。
+- 认领人和主 Worker 同时存在时必须一致。清除已认领任务的主 Worker 时须同时加 `--release-claim`，否则更新会报 `claim_worker_mismatch`。遇到 `invalid_decision_gate` 时，可在同一次更新中替换或清除损坏的决策门。
+- 新增产物和硬门槛时自动去重。删除目标不存在时报 `artifact_not_found` 或 `hard_gate_not_found`。未指定修改项（`no_mutation`）或没有实际变化（`no_effective_change`）均不会刷新 `updated_at`。新标题和新增列表项不能为空白。已有空字符串可以保留，也可用 `--title`、`--remove-artifact ""` 或 `--clear-hard-gate ""` 修复。
+- 任务和回执与 `handoff` 共用 64 层的对象或数组嵌套上限，根对象计入层数，超限报 `nesting_too_deep`。
+
+`task` 沿用 `init` 的 POSIX 路径和权限要求，拒绝符号链接。写入时按需创建目录（`0700`），原子写入 JSON（`0600`）。`--now` 可指定 ISO 时间，默认使用当前 UTC 时间。`--json task …` 和 `task … --json` 均返回单个 JSON 对象，成功时包含 `action`、`mode`、`applied`、`path` 和 `task` 或 `receipt`。
+
+在文件系统支持时，`init` 和 `task` 会在创建目录或发布文件后同步父目录。报 `directory_sync_failed` 时文件可能已替换。启动时标准输出不可用会阻止写入。若稍后输出失败（`stdout_unavailable`，退出码 1），更改可能已写入。遇到这两种错误时，请先核对文件再重试。
+
 ## 每日公司简报
 
 `brief` 默认生成 Markdown，列出待关注事项、Owner 和 Worker 的工作量以及各任务的下一步。以下任务和时间均为合成示例。
