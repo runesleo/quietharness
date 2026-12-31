@@ -838,6 +838,364 @@ else:
     expect(data["summary"]["fail"] == 5, data)
 
 
+# ---------- inspect_state (synthetic files and timestamps only) ----------
+
+def inspect_state(home, *args, env=None, code=0, usage=False):
+    command = [sys.executable, str(LAB / "scripts/inspect_state.py"), *map(str, args)]
+    proc = subprocess.run(command, cwd=LAB, env={"HOME": str(home), "PYTHONUTF8": "1", **(env or {})},
+                          capture_output=True, text=True, timeout=5)
+    expect(proc.returncode == code, (args, proc.returncode, proc.stdout, proc.stderr))
+    if usage:
+        expect("usage:" in proc.stderr and "Traceback" not in proc.stderr, proc.stderr)
+        return
+    expect(not proc.stderr, proc.stderr)
+    return proc.stdout
+
+
+def inspected(home, *args, **kwargs):
+    return json.loads(inspect_state(home, "--json", *args, **kwargs))
+
+
+@case
+def inspect_matches_real_hook():
+    home = Path(TMP) / "inspect-parity"
+    home.mkdir()
+    source = home / "list"
+    env = needs_env(source, "inspect-parity/seen")
+    for spec in ("来源：|Source:", "Origin:|经由"):
+        first, second = spec.split("|")
+        source.write_text(f"- [ ] Synthetic A   {first} old\n- [ ] 合成 B\n- [ ] Synthetic A {second} new\n"
+                          "- [x] Synthetic C\n- [X] Synthetic D\n  - [ ] Ignored\n* [ ] Ignored", encoding="utf-8-sig")
+        env["NEEDS_ME_SOURCE_MARKERS"] = spec
+        event = {"session_id": "synthetic", "hook_event_name": "SessionStart"}
+        context = ctx_of(run("needs_me_surface.py", event, env))
+        data = inspected(home, env=env)
+        check = data["checklist"]
+        expect((check["raw_unchecked_count"], check["open_count"], check["completed_count"]) == (3, 2, 2), check)
+        items = check["items"]
+        expect(context.splitlines()[1:3] == [f"- [{i['fingerprint']}] {i['description']}" for i in items], context)
+        expect(check["source_counts"] == {"new": 1}, check)
+        expect(items[0]["source"] == "new" and items[0]["duplicate"], items)
+        expect(data["findings"] == [dict(id="duplicate_fingerprint", lines=[1, 3],
+                                         fingerprint=items[0]["fingerprint"])], data)
+        expect(data["needs_me_seen"]["sessions"][0]["unseen_open_count"] == 0, data)
+        other = inspected(home, "--checklist", source, "--source-markers", spec)
+        expect(other["checklist"] == check, other)
+
+
+@case
+def inspect_missing_and_empty():
+    home = Path(TMP) / "inspect-default"
+    home.mkdir()
+    data = inspected(home, "--strict", code=2)
+    check = data["checklist"]
+    expect(check["status"] == "UNKNOWN" and check["reason"] == "missing" and check["open_count"] is None, data)
+    for key in ("needs_me_seen", "title_nudge"):
+        expect(data[key]["status"] == "missing" and not data[key]["sessions"], data)
+    for fmt in ("text", "markdown"):
+        output = inspect_state(home, "--format", fmt)
+        expect("open_count=UNKNOWN" in output, output)
+    expect(not list(home.iterdir()), home)
+    (home / ".claude").mkdir()
+    (home / ".claude/needs-me.md").write_bytes(b" " * 262144)
+    expect(inspected(home, "--strict")["checklist"]["open_count"] == 0, home)
+    expect(not (home / ".local").exists(), "created state directories")
+
+
+@case
+def inspect_unavailable_sources():
+    home = Path(TMP) / "inspect-unknown"
+    home.mkdir()
+    (home / "link").symlink_to(EXAMPLE)
+    (home / "bad").write_bytes(b"\xff")
+    (home / "large").write_bytes(b" " * 262145)
+    (home / "denied").touch(mode=0)
+    denied = inspected(home, "--checklist", home / "denied")["checklist"]
+    expect(denied["status"] == ("OK" if os.access(home / "denied", os.R_OK) else "UNKNOWN"), denied)
+    os.mkfifo(home / "pipe")
+    for name, reason in (("link", "symlink_rejected"), ("bad", "invalid_utf8"), ("large", "too_large"),
+                         ("pipe", "not_regular_file"), (".", "not_regular_file")):
+        check = inspected(home, "--checklist", home / name)["checklist"]
+        expect(check["status"] == "UNKNOWN" and check["reason"] == reason and check["open_count"] is None, check)
+
+
+@case
+def inspect_item_limits():
+    home = Path(TMP) / "inspect-limits"
+    home.mkdir()
+    source = home / "list"
+    source.write_text("- [ ]  \t\n- [ ] " + "a" * 400 + "\n- [ ] " + "b" * 401 + "\n- [ ] " + "a" * 400)
+    args = ("--checklist", source, "--max-emit", "1", "--strict")
+    data = inspected(home, *args, code=2)
+    check = data["checklist"]
+    expect(check["raw_unchecked_count"] == 4 and check["open_count"] == 2, check)
+    expect(check["returned_first_pass"] == check["remaining_overflow_count"] == 1, check)
+    expect([i["truncated"] for i in check["items"]] == [False, True], check)
+    expect({f["id"] for f in data["findings"]} ==
+           {"empty_unchecked", "truncated_item", "duplicate_fingerprint", "overflow"}, data)
+    text = inspect_state(home, *args, "--include-items", code=2)
+    expect("[duplicate]" in text and "[truncated]" in text and "b" * 401 not in text, text)
+
+
+@case
+def inspect_emit_settings():
+    home = Path(TMP) / "inspect-settings"
+    env = {"NEEDS_ME_PATH": str(EXAMPLE), "NEEDS_ME_MAX_EMIT": "bad"}
+    for args, limit in (((), 40), (("--max-emit", "nan"), 40), (("--max-emit", "-2"), 1)):
+        data = inspected(home, *args, "--strict", env=env, code=2)
+        expect(data["checklist"]["max_emit"] == limit and data["findings"][0]["id"] == "invalid_max_emit", data)
+    inspected(home, "--max-emit", "5", "--strict", env=env)
+    env["NEEDS_ME_MAX_EMIT"] = "2"
+    expect(inspected(home, "--strict", env=env, code=2)["checklist"]["remaining_overflow_count"] == 1, env)
+
+
+@case
+def inspect_coverage_session_filter_and_read_only():
+    home = Path(TMP) / "inspect-state"
+    seen, title = home / "seen", home / "title"
+    seen.mkdir(parents=True)
+    title.mkdir()
+    source = home / "list"
+    source.write_bytes(EXAMPLE.read_bytes())
+    fp = inspected(home, "--checklist", source)["checklist"]["items"][0]["fingerprint"]
+    cursor = seen / "synthetic1.json"
+    cursor.write_text(json.dumps(dict(version=2, injected_fingerprints=[fp, "0" * 16])))
+    target = title / "target"
+    target.write_text('{"prompts": 3, "last_nudge": 1.5}')
+    (title / "synthetic.1.json").symlink_to(target)
+    for folder in (seen, title):
+        (folder / "other.json").write_text("{}")
+    os.utime(cursor, (0, 0))
+    os.utime(target, (1, 1))
+
+    def snapshot():
+        return {p: p.lstat().st_mtime_ns for p in home.rglob("*")}
+
+    before = snapshot()
+    args = ("--seen-dir", seen, "--title-dir", title, "--session", "synthetic.1", "--now", "604801")
+    data = inspected(home, *args, "--checklist", source)
+    session, = data["needs_me_seen"]["sessions"]
+    expect(session["valid"] and session["stale"] and session["total_recorded_fingerprints"] == 2, session)
+    expect((session["seen_open_count"], session["unseen_open_count"], session["orphan_fingerprint_count"])
+           == (1, 2, 1), session)
+    nudge, = data["title_nudge"]["sessions"]
+    expect(nudge["valid"] and not nudge["stale"] and nudge["prompts"] == 3 and nudge["last_nudge"] == 1.5, nudge)
+    data = inspected(home, *args, "--stale-days", "0.5")
+    session, = data["needs_me_seen"]["sessions"]
+    expect(session["total_recorded_fingerprints"] == 2 and session["seen_open_count"] is None
+           and session["unseen_open_count"] is None and session["orphan_fingerprint_count"] is None, session)
+    expect(data["title_nudge"]["sessions"][0]["stale"], data)
+    expect(before == snapshot(), "inspection changed state")
+
+
+@case
+def inspect_large_cursor():
+    home = Path(TMP) / "inspect-large"
+    home.mkdir()
+    cursor = home / "synthetic.json"
+    raw = json.dumps(dict(version=2, injected_fingerprints=[f"{i:016x}" for i in range(13106)])).encode()
+    expect(len(raw) > 262144, len(raw))
+    for content in (raw, raw.ljust(1048576)):
+        cursor.write_bytes(content)
+        data = inspected(home, "--checklist", EXAMPLE, "--seen-dir", home, "--strict")
+        entry, = data["needs_me_seen"]["sessions"]
+        expect(entry["valid"] and entry["total_recorded_fingerprints"] == 13106, entry)
+
+
+@case
+def inspect_marker_and_emit_normalization():
+    home = Path(TMP) / "inspect-markers"
+    home.mkdir()
+    source = home / "list"
+    source.write_text("- [ ] Synthetic Source: one\n- [ ] Synthetic Source: two")
+    for spec, count in (("", 1), ("  Source:  ", 1), ("|", 2), ("   ", 2)):
+        env = {"NEEDS_ME_SOURCE_MARKERS": spec, "NEEDS_ME_MAX_EMIT": "\x1c2\x1c"}
+        data = inspected(home, "--checklist", source, env=env)
+        check = data["checklist"]
+        expect(check["max_emit"] == 2 and check["open_count"] == count, data)
+        expect(all(f["id"] == "duplicate_fingerprint" for f in data["findings"]), data)
+        env["NEEDS_ME_SOURCE_MARKERS"] = "|" if count == 1 else "Source:"
+        other = inspected(home, "--checklist", source, "--source-markers", spec, env=env)
+        expect(other == data, other)
+
+
+@case
+def inspect_scan_limit():
+    home = Path(TMP) / "inspect-scan"
+    home.mkdir()
+    args = ("--checklist", EXAMPLE, "--title-dir", home, "--strict")
+    target = home / "target"
+    target.write_text('{"prompts":1,"last_nudge":0,"extra":true}')
+    for i in reversed(range(1000)):
+        (home / f"synthetic{i}.json").symlink_to(target)
+    group = inspected(home, *args)["title_nudge"]
+    expect(len(group["sessions"]) == 1000 and not group["truncated"], group["status"])
+    (home / "extra.json").symlink_to(target)
+    data = inspected(home, *args, code=2)
+    group = data["title_nudge"]
+    ids = [s["session_id"] for s in group["sessions"]]
+    expect(group["truncated"] and len(ids) == 1000 and ids == sorted(ids), len(ids))
+    expect(data["findings"] == [dict(id="scan_truncated", directory="title-nudge", limit=1000)], data["findings"])
+
+
+@case
+def inspect_direct_session_lookup():
+    home = Path(TMP) / "inspect-direct"
+    seen, title = home / "seen", home / "title"
+    seen.mkdir(parents=True)
+    title.mkdir()
+    for name in ("foo", "unknown", "x" * 80):
+        (seen / f"{name}.json").write_text('{"version":2,"injected_fingerprints":[]}')
+    for name in (".foo", "foo", "!!!", "x" * 81):
+        (title / f"{name}.json").write_text('{"prompts":1,"last_nudge":0}')
+    guard = """
+import runpy, sys
+sys.argv.pop(0)
+def guard(event, args):
+    if event in ("os.listdir", "os.scandir") and str(args[0]) in sys.argv:
+        raise AssertionError(event)
+sys.addaudithook(guard)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+    for raw, cursors, titles in ((".foo", ["foo"], []), ("../foo", ["foo"], []),
+                                 (" !!! ", ["unknown"], ["!!!"]), ("absent", [], []),
+                                 ("x" * 81, ["x" * 80], ["x" * 81])):
+        command = [sys.executable, "-c", guard, "scripts/inspect_state.py", "--strict", "--json",
+                   "--checklist", str(EXAMPLE), "--seen-dir", str(seen), "--title-dir", str(title), "--session", raw]
+        proc = subprocess.run(command, cwd=LAB, env={"HOME": str(home)}, capture_output=True, timeout=5)
+        expect(proc.returncode == 0 and not proc.stderr, proc.stderr)
+        data = json.loads(proc.stdout)
+        for key, expected in (("needs_me_seen", cursors), ("title_nudge", titles)):
+            expect([s["session_id"] for s in data[key]["sessions"]] == expected, data)
+
+
+@case
+def inspect_source_privacy_and_encoding():
+    home = Path(TMP) / "inspect-private"
+    home.mkdir()
+    source = home / "合成"
+    label = "SyntheticPrivate`|\x1b\u202e" + "z" * 20000
+    source.write_text("- [ ] 合成 Source: " + label, encoding="utf-8")
+    args = ("--checklist", source)
+    env = {"PYTHONIOENCODING": "ascii"}
+    check = inspected(home, *args, env=env)["checklist"]
+    expect(check["source_counts"] == {label: 1} and check["items"][0]["source"] == label, "JSON lost label")
+    for fmt in ("text", "markdown"):
+        summary = inspect_state(home, *args, "--format", fmt)
+        expect("SyntheticPrivate" not in summary and "source=" not in summary, summary)
+        for encoding in (None, env):
+            text = inspect_state(home, *args, "--format", fmt, "--include-items", env=encoding)
+            expect(r"SyntheticPrivate\`\|" in text and "z" * 401 not in text, text)
+            expect("\x1b" not in text and "\u202e" not in text, text)
+            if encoding:
+                expect(text.isascii(), text)
+
+
+@case
+def inspect_closed_pipe():
+    for fmt in ("text", "markdown", "json"):
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as pipe:
+            command = [sys.executable, "scripts/inspect_state.py", "--format", fmt, "--checklist", str(EXAMPLE)]
+            proc = subprocess.run(command, cwd=LAB, env={"HOME": TMP}, stdout=pipe,
+                                  stderr=subprocess.PIPE, timeout=5)
+        expect(proc.returncode == 0 and not proc.stderr, (fmt, proc.returncode, proc.stderr))
+
+
+@case
+def inspect_bad_state_files():
+    home = Path(TMP) / "inspect-invalid"
+    seen, title = home / "seen", home / "title"
+    seen.mkdir(parents=True)
+    title.mkdir()
+    common = dict(pipe="not_regular_file", linked="not_regular_file", directory="not_regular_file",
+                  large="too_large", broken="invalid_json", deep="invalid_json", dangling="broken_symlink",
+                  encoding="invalid_utf8", constant="invalid_json", parent="not_a_directory")
+    for folder in (seen, title):
+        os.mkfifo(folder / "pipe.json")
+        (folder / "linked.json").symlink_to(folder / "pipe.json")
+        (folder / "directory.json").mkdir()
+        (folder / "large.json").write_bytes(b" " * 1048577)
+        (folder / "broken.json").write_text("{")
+        (folder / "deep.json").write_text("[" * 2000 + "]" * 2000)
+        (folder / "dangling.json").symlink_to(folder / "absent")
+        (folder / "encoding.json").write_bytes(b"\xff")
+        (folder / "parent.json").symlink_to(EXAMPLE / "child")
+        (folder / "constant.json").write_text(
+            '{"version":2,"injected_fingerprints":[],"prompts":1,"last_nudge":0,"extra":NaN}')
+    expected_seen = dict(common, old="wrong_version")
+    (seen / "old.json").write_text('{"version":1,"injected_fingerprints":[]}')
+    for i, bad in enumerate((None, "abc", [True], ["A" * 16], ["0" * 15])):
+        (seen / f"bad{i}.json").write_text(json.dumps(dict(version=2, injected_fingerprints=bad)))
+        expected_seen[f"bad{i}"] = "invalid_fingerprints"
+    expected_title = dict(common, overflow="invalid_last_nudge")
+    (title / "overflow.json").write_text('{"prompts":1,"last_nudge":1e999}')
+    for reason, cases in (
+        ("invalid_prompts", [{}, {"last_nudge": 0}] + [dict(prompts=p, last_nudge=0) for p in (False, -1, 1.5, "2")]),
+        ("invalid_last_nudge", [{"prompts": 1}] + [dict(prompts=1, last_nudge=t)
+                                                   for t in (True, -1, None, "1", 10**310)]),
+        ("invalid_json", [dict(prompts=1, last_nudge=t) for t in (float("inf"), float("-inf"), float("nan"))]),
+    ):
+        for i, value in enumerate(cases):
+            name = f"{reason}{i}"
+            (title / f"{name}.json").write_text(json.dumps(value))
+            expected_title[name] = reason
+    env = {"NEEDS_ME_SEEN_DIR": str(seen), "TITLE_NUDGE_STATE_DIR": str(title), "NEEDS_ME_PATH": str(EXAMPLE)}
+    data = inspected(home, "--strict", env=env, code=2)
+    for key, expected in (("needs_me_seen", expected_seen), ("title_nudge", expected_title)):
+        reasons = {s["session_id"]: s.get("reason") for s in data[key]["sessions"] if not s["valid"]}
+        expect(reasons == expected, reasons)
+        findings = {f["session_id"]: f["id"] for f in data["findings"] if f["directory"] == key.replace("_", "-")}
+        expect(findings == expected, findings)
+    filtered = inspected(home, "--session", "dangling", "--strict", env=env, code=2)
+    expect([f["id"] for f in filtered["findings"]] == ["broken_symlink"] * 2, filtered)
+
+
+@case
+def inspect_bad_directories():
+    home = Path(TMP) / "inspect-directories"
+    home.mkdir(mode=0o700)
+    (home / "blocked").mkdir(mode=0)
+    data = inspected(home, "--checklist", EXAMPLE, "--seen-dir", EXAMPLE, "--title-dir", home / "blocked",
+                     "--strict", code=2)
+    blocked = "ok" if os.access(home / "blocked", os.R_OK) else "unreadable"
+    expect(data["needs_me_seen"]["status"] == "not_a_directory" and data["title_nudge"]["status"] == blocked, data)
+    (home / "link").symlink_to(home / "absent")
+    data = inspected(home, "--checklist", EXAMPLE, "--seen-dir", home / "link", "--strict", code=2)
+    expect(data["needs_me_seen"]["status"] == "broken_directory_symlink", data)
+    expect(data["findings"] == [dict(id="broken_directory_symlink", directory="needs-me-seen")], data)
+    check = inspected(home, "--checklist", EXAMPLE / "child")["checklist"]
+    expect(check["reason"] == "not_a_directory", check)
+
+
+@case
+def inspect_safe_formats():
+    home = Path(TMP) / "inspect-output"
+    home.mkdir()
+    source = home / "source"
+    source.write_text("- [ ] Synthetic \x1b[31m\u202e# [link](url)|<tag>*", encoding="utf-8")
+    (home / "bad\n# heading.json").write_text("{}")
+    args = ("--checklist", source, "--seen-dir", home)
+    data = inspected(home, *args)
+    expect(json.loads(inspect_state(home, *args, "--format", "json")) == data, data)
+    expect("Synthetic" not in inspect_state(home, *args), "text exposed items by default")
+    for fmt in ("text", "markdown"):
+        text = inspect_state(home, *args, "--format", fmt, "--include-items")
+        expect(data["checklist"]["items"][0]["fingerprint"] in text, text)
+        expect("\x1b" not in text and "\u202e" not in text and "bad\n" not in text, text)
+        if fmt == "markdown":
+            expect("## Checklist" in text and r"\# \[link\]\(url\)\|\<tag\>\*" in text, text)
+
+
+@case
+def inspect_usage_errors():
+    for args in (("--now", "-1"), ("--now", "nan"), ("--now", "inf"), ("--stale-days", "0"),
+                 ("--stale-days", "-1"), ("--stale-days", "nan"), ("--stale-days", "inf"),
+                 ("--format", "bad"), ("--format", "text", "--json"), ("--session", " "), ("--checklist", "")):
+        inspect_state(TMP, *args, code=2, usage=True)
+
+
 def main():
     global TMP
     with tempfile.TemporaryDirectory() as tmp:
