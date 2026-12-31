@@ -3,10 +3,12 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import string
 import sys
 from collections import Counter
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path, PureWindowsPath
@@ -190,8 +192,10 @@ def process_event(raw, check=False, seen=None, include_event=False):
     return result
 
 
-def batch_results(path, include_event=False, number_utf8=False):
-    seen = set()
+def batch_results(path, include_event=False, number_utf8=False, seen=None, number_read=False):
+    if seen is None:
+        seen = set()
+    number = 0
     try:
         # Defer UTF-8 errors to the offending line even when the reader reads ahead.
         with open(path, encoding="utf-8", errors="surrogateescape") as stream:
@@ -206,7 +210,10 @@ def batch_results(path, include_event=False, number_utf8=False):
             error["line"] = number
         yield error
     except OSError:
-        yield {"status": INVALID, "errors": ["read"]}
+        error = {"status": INVALID, "errors": ["read"]}
+        if number_read:
+            error["line"] = number + 1
+        yield error
 
 
 def batch(path, as_json):
@@ -519,9 +526,7 @@ def print_diff(report, markdown):
             print(issue["input"] + " " + format_result(issue))
 
 
-def diff(args, parser):
-    if args.before == args.after == "-":
-        parser.error("only one snapshot may read stdin")
+def report_options(args, parser):
     if args.json:
         for fmt in args.format:
             if fmt != "json":
@@ -530,6 +535,13 @@ def diff(args, parser):
     now = datetime.now(timezone.utc) if args.now is None else utc_time(args.now)
     if now is None:
         parser.error("--now requires a valid date or timestamp with at most 6 fractional digits")
+    return output, now
+
+
+def diff(args, parser):
+    if args.before == args.after == "-":
+        parser.error("only one snapshot may read stdin")
+    output, now = report_options(args, parser)
     report = collect_diff(args, now, sla_limits(args, parser))
     if output == "json":
         print(json.dumps(report, ensure_ascii=False))
@@ -539,6 +551,353 @@ def diff(args, parser):
         return 1
     return int(bool((args.fail_on_overdue and report["overdue"]) or
                     (args.fail_on_new and report["new"])))
+
+
+BUCKETS = ("interrupt", "defer", "muted", "suppressed")
+EXACT_MATCH = ("source", "owner", "task_ref", "dedupe_key", "gate_id", "kind", "severity", "outcome")
+PREDICATES = {
+    "mutes": {"source", "owner", "task_ref", "task_ref_prefix", "dedupe_key", "gate_id", "max_severity"},
+    "rules": set(EXACT_MATCH) | {"task_ref_prefix", "min_severity"},
+}
+POLICY_ENUMS = {
+    "action": ("interrupt", "defer", "suppress"), "outcome": ("ACTION_REQUIRED", "RISK_ALERT"),
+    "kind": KINDS, "severity": SEVERITIES, "min_severity": SEVERITIES, "max_severity": SEVERITIES,
+}
+CLOCK = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
+ZONE = re.compile(r"UTC|Z|[+-](?:[01][0-9]|2[0-3])(?::?[0-5][0-9])?")
+
+
+def validate_quiet_hours(quiet):
+    if not isinstance(quiet, dict) or quiet.keys() - {
+        "start", "end", "timezone", "allow_severities", "allow_kinds"
+    }:
+        raise ValueError("quiet_hours object or unknown field")
+    for key, pattern in (("start", CLOCK), ("end", CLOCK), ("timezone", ZONE)):
+        value = quiet.get(key, "UTC" if key == "timezone" else None)
+        if not isinstance(value, str) or not pattern.fullmatch(value):
+            raise ValueError("quiet_hours." + key)
+    if quiet["start"] == quiet["end"]:
+        raise ValueError("quiet_hours.start and end must differ")
+    for key, choices in (("allow_severities", SEVERITIES), ("allow_kinds", KINDS)):
+        values = quiet.get(key, [])
+        if (not isinstance(values, list) or not all(nonempty(v) and v in choices for v in values)
+                or len(set(values)) != len(values)):
+            raise ValueError("quiet_hours." + key)
+
+
+# Keep these character ranges in sync with the policy schema's $defs/text.
+POLICY_FORBIDDEN = r"\u0000-\u001f\u007f-\u009f\ufeff"
+POLICY_SPACES = r" \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000"
+POLICY_TEXT = re.compile(
+    rf"^[{POLICY_SPACES}]*[^{POLICY_FORBIDDEN}{POLICY_SPACES}][^{POLICY_FORBIDDEN}]*(?![\s\S])"
+)
+
+
+def policy_text(value):
+    return isinstance(value, str) and POLICY_TEXT.fullmatch(value) is not None
+
+
+def policy_integer(value):
+    if type(value) is int:
+        return True
+    return isinstance(value, Decimal) and value.is_finite() and value == value.to_integral_value()
+
+
+def policy_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+
+def validate_policy(policy):
+    if not isinstance(policy, dict) or policy.keys() - {
+        "schema_version", "policy_name", "quiet_hours", "mutes", "rules", "max_interrupts"
+    }:
+        raise ValueError("expected object without unknown fields")
+    if not policy_integer(policy.get("schema_version")) or policy["schema_version"] != 1:
+        raise ValueError("schema_version must be 1")
+    policy["schema_version"] = 1
+    name = policy.get("policy_name", "default")
+    if not policy_text(name) or len(name) > 120:
+        raise ValueError("policy_name")
+    limit = policy.get("max_interrupts", 1)
+    if not policy_integer(limit) or limit < 1:
+        raise ValueError("max_interrupts must be a positive integer")
+    if "max_interrupts" in policy:
+        # Check the JSON output digit limit before expanding exponent notation.
+        digits = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+        if isinstance(limit, Decimal) and digits and limit.adjusted() >= digits:
+            raise ValueError("max_interrupts too large to serialize")
+        policy["max_interrupts"] = int(limit)
+    if "quiet_hours" in policy:
+        validate_quiet_hours(policy["quiet_hours"])
+    for group, predicates in PREDICATES.items():
+        entries = policy.get(group, [])
+        if not isinstance(entries, list):
+            raise ValueError(group + " must be an array")
+        metadata = {"until"} if group == "mutes" else {"action", "channel"}
+        seen = set()
+        for index, entry in enumerate(entries):
+            label = f"{group}[{index}]"
+            if not isinstance(entry, dict) or entry.keys() - predicates - metadata - {"id", "reason"}:
+                raise ValueError(label + " object or unknown field")
+            if not entry.keys() & predicates:
+                raise ValueError(label + " requires a predicate")
+            if not policy_text(entry.get("id")) or entry["id"] in seen:
+                raise ValueError(label + " missing, invalid or duplicate id")
+            seen.add(entry["id"])
+            if group == "rules" and "action" not in entry:
+                raise ValueError(label + ".action required")
+            for key, value in entry.items():
+                if (not policy_text(value) or key in POLICY_ENUMS and value not in POLICY_ENUMS[key]
+                        or key == "until" and utc_time(value) is None):
+                    raise ValueError(label + "." + key)
+
+
+def load_policy(path, parser):
+    if path is None:
+        return {"schema_version": 1}
+    try:
+        policy = json.loads(path.read_text(encoding="utf-8"), parse_float=Decimal,
+                            parse_constant=reject_constant, object_pairs_hook=policy_object)
+        json.dumps(policy, ensure_ascii=False, default=str).encode("utf-8")
+    except OSError:
+        parser.error("cannot read policy")
+    except UnicodeError:
+        parser.error("invalid policy utf8")
+    except (ValueError, InvalidOperation, RecursionError, MemoryError):
+        parser.error("invalid policy JSON")
+    try:
+        validate_policy(policy)
+    except ValueError as exc:
+        parser.error("invalid policy: " + str(exc))
+    return policy
+
+
+def in_quiet_hours(quiet, now):
+    if not quiet:
+        return False
+    zone = quiet.get("timezone", "UTC")
+    minutes = now.hour * 60 + now.minute
+    if zone not in ("UTC", "Z"):
+        digits = zone[1:].replace(":", "").ljust(4, "0")
+        offset = int(digits[:2]) * 60 + int(digits[2:])
+        minutes += offset if zone[0] == "+" else -offset
+    # Only the local clock matters, even near the limits of the calendar.
+    clock = f"{minutes // 60 % 24:02}:{minutes % 60:02}"
+    start, end = quiet["start"], quiet["end"]
+    return start <= clock < end if start < end else clock >= start or clock < end
+
+
+def matches(item, rule):
+    if any(item.get(key) != rule[key] for key in EXACT_MATCH if key in rule):
+        return False
+    return (item["task_ref"].startswith(rule.get("task_ref_prefix", ""))
+            and SEVERITIES.index(rule.get("min_severity", "low")) <= SEVERITIES.index(item["severity"])
+            <= SEVERITIES.index(rule.get("max_severity", "critical")))
+
+
+def route_item(item, mutes, rules, quiet):
+    for mute in mutes:
+        if matches(item, mute):
+            item.update(matched_rule=mute["id"], reason=mute.get("reason", "muted_by_policy"))
+            return "muted"
+    for rule in rules:
+        if not matches(item, rule):
+            continue
+        item["matched_rule"] = rule["id"]
+        if "channel" in rule:
+            item["channel"] = rule["channel"]
+        if rule["action"] == "suppress":
+            item["reason"] = rule.get("reason", "suppressed_by_policy")
+            return "suppressed"
+        if rule["action"] == "defer":
+            item["reason"] = rule.get("reason", "deferred_by_policy")
+            return "defer"
+        item["reason"] = rule.get("reason", item["reason"])
+        break
+    if (quiet and item["severity"] not in quiet.get("allow_severities", ["critical"])
+            and item["kind"] not in quiet.get("allow_kinds", [])):
+        item["reason"] = "quiet_hours"
+        return "defer"
+    return "interrupt"
+
+
+def triage_priority(item):
+    instant = utc_time(item["occurred_at"])
+    return (item["outcome"] != "ACTION_REQUIRED", -SEVERITIES.index(item["severity"]),
+            instant is None, instant, item["dedupe_key"], item["event_id"])
+
+
+def triage_results(path, seen):
+    number = 0
+    try:
+        with (nullcontext(sys.stdin.buffer) if path == "-" else open(path, "rb")) as stream:
+            for number, raw in enumerate(stream, 1):
+                try:
+                    line = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    yield {"line": number, "errors": ["utf8"]}
+                    continue
+                if line.strip():
+                    yield {"line": number, **process_event(line, seen=seen, include_event=True)}
+    except OSError:
+        yield {"line": number + 1, "errors": ["read"]}
+
+
+def read_triage_inputs(paths, report):
+    seen = set()
+    active = {}
+    for raw_path in paths:
+        path = os.fsencode(raw_path).decode("utf-8", errors="backslashreplace")
+        stats = dict(input=path, raw_events=0, valid_events=0, duplicates=0, invalid=0)
+        report["by_input"].append(stats)
+        for result in triage_results(raw_path, seen):
+            stats["raw_events"] += 1
+            if "errors" in result:
+                report["status"] = "invalid"
+                stats["invalid"] += 1
+                issue = dict(input=path, line=result["line"], errors=result["errors"])
+                if result["errors"] == ["read"]:
+                    stats["raw_events"] -= 1
+                else:
+                    report["invalid"].append(issue)
+                if result["errors"] in (["utf8"], ["read"]):
+                    report["errors"].append(issue)
+                continue
+            stats["valid_events"] += 1
+            event = result["event"]
+            source = event["source"]
+            if source not in report["by_source"]:
+                report["by_source"][source] = dict.fromkeys(("valid_events",) + BUCKETS, 0)
+            report["by_source"][source]["valid_events"] += 1
+            item = dict(event, input=path, line=result["line"], outcome=result["outcome"],
+                        reason=result["reason"], gate_id=event.get("decision", {}).get("gate_id", ""))
+            if result["reason"] == "duplicate":
+                stats["duplicates"] += 1
+                report["suppressed"].append(item)
+                continue
+            key = item["dedupe_key"]
+            if key in active:
+                previous = active.pop(key)
+                previous["reason"] = "superseded"
+                report["suppressed"].append(previous)
+            if item["outcome"] == "SUPPRESS":
+                report["suppressed"].append(item)
+            else:
+                active[key] = item
+    return active
+
+
+def collect_triage(args, policy, now):
+    quiet = policy.get("quiet_hours")
+    limit = args.max_interrupts if args.max_interrupts is not None else policy.get("max_interrupts")
+    report = dict(status="ok", now=now.isoformat(), policy=policy.get("policy_name", "default"),
+                  quiet_hours_active=in_quiet_hours(quiet, now), max_interrupts=limit,
+                  by_input=[], by_source={}, expired_mutes=[], invalid=[], errors=[])
+    report.update({name: [] for name in BUCKETS})
+    mutes = []
+    for mute in policy.get("mutes", []):
+        if "until" in mute and now >= utc_time(mute["until"]):
+            report["expired_mutes"].append(mute)
+        else:
+            mutes.append(mute)
+    active = read_triage_inputs(args.inputs, report)
+    for item in active.values():
+        bucket = route_item(item, mutes, policy.get("rules", []), quiet if report["quiet_hours_active"] else None)
+        report[bucket].append(item)
+
+    interrupts = report["interrupt"]
+    interrupts.sort(key=triage_priority)
+    if limit is not None:
+        for item in interrupts[limit:]:
+            item["reason"] = "interruption_budget_exceeded"
+            report["defer"].append(item)
+        del interrupts[limit:]
+    counts = dict(inputs=len(args.inputs), active_keys=len(active), expired_mutes=len(report["expired_mutes"]))
+    for field in ("raw_events", "valid_events", "duplicates", "invalid"):
+        counts[field] = sum(stats[field] for stats in report["by_input"])
+    for bucket in BUCKETS:
+        if bucket != "interrupt":
+            report[bucket].sort(key=triage_priority)
+        counts[bucket] = len(report[bucket])
+        for item in report[bucket]:
+            report["by_source"][item["source"]][bucket] += 1
+    report["counts"] = counts
+    valid = counts["valid_events"]
+    report["noise_reduction_pct"] = round(100 * (valid - len(interrupts)) / valid, 1) if valid else 0.0
+    return report
+
+
+def print_triage(report, markdown, include_suppressed):
+    def display(value):
+        value = single_line(value)
+        return value.translate(MARKDOWN_ESCAPES) if markdown else value
+
+    heading = "## " if markdown else ""
+    print(f"{heading}Attention triage ({report['status']}) at {report['now']}")
+    print(f"- policy={display(report['policy'])} quiet_hours_active={report['quiet_hours_active']} "
+          f"max_interrupts={report['max_interrupts'] or 'unlimited'}")
+    print("- " + " ".join(f"{key}={count}" for key, count in report["counts"].items()))
+    print(f"- Noise reduction: {report['noise_reduction_pct']:.1f}%")
+    for bucket in BUCKETS:
+        if bucket == "suppressed" and not include_suppressed:
+            continue
+        print(f"\n{heading}{bucket.upper()} ({len(report[bucket])})")
+        for item in report[bucket]:
+            line = (f"[{item['severity']}] {item['outcome']} task={display(item['task_ref'])} "
+                    f"source={display(item['source'])} {display(item['summary'])}")
+            if item["outcome"] == "ACTION_REQUIRED":
+                line += " question=" + display(item["decision"]["question"])
+            for field in ("gate_id", "reason", "matched_rule", "channel"):
+                if item.get(field):
+                    line += f" {field}={display(item[field])}"
+            print("- " + line)
+    print(f"\n{heading}EXPIRED_MUTES ({len(report['expired_mutes'])})")
+    for mute in report["expired_mutes"]:
+        print(f"- Warning: {display(mute['id'])} expired at {display(mute['until'])}")
+    for issue in report["invalid"]:
+        print("- " + display(issue["input"]) + " " + format_result(issue))
+    for issue in report["errors"]:
+        if issue["errors"] == ["read"]:
+            print("- " + display(issue["input"]) + " " + format_result(issue))
+
+
+def triage(args, parser):
+    if len(set(args.format)) > 1:
+        parser.error("conflicting --format values")
+    if args.inputs.count("-") > 1:
+        parser.error("only one input may read stdin")
+    output, now = report_options(args, parser)
+    report = collect_triage(args, load_policy(args.policy, parser), now)
+    if output == "json":
+        print(json.dumps(report, ensure_ascii=False, default=int))
+    else:
+        print_triage(report, output == "markdown", args.include_suppressed)
+    return int(report["status"] == "invalid" or bool(args.fail_on_interrupt and report["interrupt"]))
+
+
+def positive_integer(value):
+    if not re.fullmatch("[0-9]+", value) or int(value) < 1:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return int(value)
+
+
+def add_triage_parser(sub):
+    review = sub.add_parser("triage", help="combine JSONL streams and apply a read-only inbox policy",
+                            allow_abbrev=False)
+    review.add_argument("inputs", nargs="+", help="JSONL paths in order, at most one - for stdin")
+    review.add_argument("--policy", type=Path, metavar="FILE")
+    review.add_argument("--now", metavar="ISO", help="reference time (default: current UTC)")
+    review.add_argument("--max-interrupts", type=positive_integer, metavar="N")
+    review.add_argument("--format", action="append", default=[], choices=("text", "markdown", "json"))
+    review.add_argument("--json", action="store_true", help="alias for --format json")
+    review.add_argument("--include-suppressed", action="store_true")
+    review.add_argument("--fail-on-interrupt", action="store_true")
+    return review
 
 
 def fingerprint(value):
@@ -705,8 +1064,8 @@ def adapt(args):
 
 class InboxParser(argparse.ArgumentParser):
     def error(self, message):
-        if sys.argv[1:2] == ["diff"]:
-            self.exit(1, "diff: " + single_line(message) + "\n")
+        if sys.argv[1:2] in (["diff"], ["triage"]):
+            self.exit(1, sys.argv[1] + ": " + single_line(message) + "\n")
         super().error(message)
 
 
@@ -750,7 +1109,12 @@ def main():
     # Keep the original top-level usage in errors from existing commands.
     if len(sys.argv) < 2 or sys.argv[1] not in sub.choices:
         compare = add_diff_parser(sub)
+        if sys.argv[1:2] != ["diff"]:
+            review = add_triage_parser(sub)
     args = parser.parse_args()
+
+    if args.command == "triage":
+        return triage(args, review)
 
     if args.command == "diff":
         return diff(args, compare)

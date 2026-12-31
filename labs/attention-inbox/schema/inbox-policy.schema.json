@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/attention-inbox/inbox-policy.schema.json",
+  "title": "Attention Inbox Policy",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "policy_name": {"$ref": "#/$defs/text", "maxLength": 120},
+    "quiet_hours": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Start inclusive, end exclusive. The CLI checks that start and end differ.",
+      "required": ["start", "end"],
+      "properties": {
+        "start": {"$ref": "#/$defs/clock"},
+        "end": {"$ref": "#/$defs/clock"},
+        "timezone": {
+          "type": "string",
+          "pattern": "^(UTC|Z|[+-]([01][0-9]|2[0-3])(:?[0-5][0-9])?)(?![\\s\\S])",
+          "default": "UTC"
+        },
+        "allow_severities": {
+          "type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/severity"},
+          "default": ["critical"]
+        },
+        "allow_kinds": {
+          "type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/kind"},
+          "default": []
+        }
+      }
+    },
+    "mutes": {
+      "type": "array", "items": {"$ref": "#/$defs/mute"},
+      "description": "The CLI checks ID uniqueness within mutes."
+    },
+    "rules": {
+      "type": "array", "items": {"$ref": "#/$defs/rule"},
+      "description": "First match wins. The CLI checks ID uniqueness within rules."
+    },
+    "max_interrupts": {"type": "integer", "minimum": 1}
+  },
+  "$defs": {
+    "text": {"type": "string", "minLength": 1, "pattern": "^[ \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*[^\\u0000-\\u001f\\u007f-\\u009f\\ufeff \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000][^\\u0000-\\u001f\\u007f-\\u009f\\ufeff]*(?![\\s\\S])"},
+    "severity": {"enum": ["low", "medium", "high", "critical"]},
+    "kind": {"enum": ["decision_required", "blocked", "failure", "risk_alert", "completion", "info"]},
+    "clock": {"type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$", "maxLength": 5},
+    "mute": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id"],
+      "properties": {
+        "id": {"$ref": "#/$defs/text"},
+        "reason": {"$ref": "#/$defs/text"},
+        "until": {
+          "type": "string",
+          "description": "The CLI also checks calendar validity and UTC conversion.",
+          "pattern": "^[0-9]{4}(-?)(0[1-9]|1[0-2])\\1(0[1-9]|[12][0-9]|3[01])([T ]([01][0-9]|2[0-3])(:?)[0-5][0-9](\\6[0-5][0-9]([.,][0-9]{1,6})?)?(Z|[+-]([01][0-9]|2[0-3])(:?[0-5][0-9])?)?)?(?![\\s\\S])"
+        },
+        "source": {"$ref": "#/$defs/text"},
+        "owner": {"$ref": "#/$defs/text"},
+        "task_ref": {"$ref": "#/$defs/text"},
+        "task_ref_prefix": {"$ref": "#/$defs/text"},
+        "dedupe_key": {"$ref": "#/$defs/text"},
+        "gate_id": {"$ref": "#/$defs/text"},
+        "max_severity": {"$ref": "#/$defs/severity"}
+      },
+      "anyOf": [
+        {"required": ["source"]}, {"required": ["owner"]}, {"required": ["task_ref"]},
+        {"required": ["task_ref_prefix"]}, {"required": ["dedupe_key"]},
+        {"required": ["gate_id"]}, {"required": ["max_severity"]}
+      ]
+    },
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "action"],
+      "properties": {
+        "id": {"$ref": "#/$defs/text"},
+        "action": {"enum": ["interrupt", "defer", "suppress"]},
+        "channel": {"$ref": "#/$defs/text"},
+        "reason": {"$ref": "#/$defs/text"},
+        "source": {"$ref": "#/$defs/text"},
+        "owner": {"$ref": "#/$defs/text"},
+        "kind": {"$ref": "#/$defs/kind"},
+        "severity": {"$ref": "#/$defs/severity"},
+        "min_severity": {"$ref": "#/$defs/severity"},
+        "outcome": {"enum": ["ACTION_REQUIRED", "RISK_ALERT"]},
+        "gate_id": {"$ref": "#/$defs/text"},
+        "task_ref": {"$ref": "#/$defs/text"},
+        "task_ref_prefix": {"$ref": "#/$defs/text"},
+        "dedupe_key": {"$ref": "#/$defs/text"}
+      },
+      "anyOf": [
+        {"required": ["source"]}, {"required": ["owner"]}, {"required": ["kind"]},
+        {"required": ["severity"]}, {"required": ["min_severity"]}, {"required": ["outcome"]},
+        {"required": ["gate_id"]}, {"required": ["task_ref"]}, {"required": ["task_ref_prefix"]},
+        {"required": ["dedupe_key"]}
+      ]
+    }
+  }
+}

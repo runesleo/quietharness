@@ -655,6 +655,198 @@ def test_diff_boundaries(path, decision):
     expect(cli(*args, "--format=json", "--json", "--format=json") == raw, "JSON aliases")
 
 
+def test_triage(path, decision, risk, completion):
+    # Synthetic inputs in delivery order, with a fixed synthetic reference time.
+    policy = path.with_suffix(".policy")
+    now = "2030-01-02T00:00:00Z"
+    args = ("triage", path, "-", "--now", now)
+
+    def write(rows):
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+    def run_policy(*flags, stamp=now, **settings):
+        policy.write_text(json.dumps(dict(schema_version=1, **settings)), encoding="utf-8")
+        return json.loads(cli("triage", path, "--policy", policy, "--now", stamp, "--json", *flags))
+
+    def keys(bucket):
+        return [item["dedupe_key"] for item in report[bucket]]
+
+    ask = dict(decision, dedupe_key="ask", source="worker-a", source_revision=1)
+    alert = dict(risk, dedupe_key="alert", source="worker-a", source_revision="z")
+    write([ask, alert])
+    rows = [dict(completion, dedupe_key="ask", source="worker-b", source_revision=2),
+            dict(ask, source="worker-b", source_revision=1.0),
+            dict(alert, source="worker-b", source_revision="a", severity="critical")]
+    stdin = "\n" + "\n".join(map(json.dumps, rows))
+    raw = cli(*args, "--json", stdin=stdin)
+    report = json.loads(raw)
+    expect(report["counts"] == dict(inputs=2, raw_events=5, valid_events=5, duplicates=1,
+                                    active_keys=1, interrupt=1, defer=0, muted=0, suppressed=4,
+                                    invalid=0, expired_mutes=0), "cross-input counts")
+    expect(report["noise_reduction_pct"] == 80 and keys("interrupt") == ["alert"], "effective state")
+    item, = report["interrupt"]
+    expect((item["input"], item["line"], item["severity"]) == ("-", 4, "critical"), "provenance")
+    expect([s["valid_events"] for s in report["by_input"]] == [2, 3], "input stats")
+    expect(report["by_source"]["worker-b"] == dict(valid_events=3, interrupt=1, defer=0,
+                                                   muted=0, suppressed=2), "source stats")
+    expect(cli(*args, "--format=json", stdin=stdin) == raw ==
+           cli(*args, "--fail-on-interrupt", "--json", code=1, stdin=stdin), "interrupt exit")
+    text = cli(*args, stdin=stdin)
+    expect("SUPPRESSED" not in text and "80.0%" in text and "INTERRUPT (1)" in text, text)
+    expect("reason=duplicate" in cli(*args, "--include-suppressed", stdin=stdin), "hidden duplicate")
+
+    quiet = dict(start="23:00", end="08:00", timezone="+08:00")
+    write([ask, alert, dict(alert, dedupe_key="urgent", severity="critical")])
+    phone = dict(id="phone", action="interrupt", channel="phone", gate_id="publish_release")
+    for zone in ("+08:00", "+0800", "+08"):
+        report = run_policy(stamp="2030-01-01T15:00:00Z", quiet_hours=dict(quiet, timezone=zone), rules=[phone])
+        expect(report["quiet_hours_active"] and keys("interrupt") == ["urgent"]
+               and keys("defer") == ["ask", "alert"] and report["defer"][0]["channel"] == "phone"
+               and all(i["reason"] == "quiet_hours" for i in report["defer"]), "overnight start")
+    expect(not run_policy(quiet_hours=quiet)["quiet_hours_active"], "overnight end")
+    report = run_policy(stamp="2030-01-01T23:59:59Z", quiet_hours=dict(quiet, allow_kinds=["decision_required"],
+                                                                 allow_severities=[]))
+    expect(keys("interrupt") == ["ask"], "kind only")
+    for stamp, active in (("12:00", True), ("13:59", True), ("14:00", False)):
+        report = run_policy(stamp="2030-01-01T" + stamp, quiet_hours=dict(start="12:00", end="14:00"))
+        expect(report["quiet_hours_active"] == active, "daytime " + stamp)
+    report = run_policy("--fail-on-interrupt", quiet_hours=dict(quiet, timezone="-00:30", allow_severities=[]))
+    expect(not report["interrupt"], "negative offset")
+
+    mute = dict(id="maintenance", source="worker-a", owner=alert["owner"], max_severity="high",
+                task_ref_prefix="synthetic-", until="2030-01-02T08:00:01+08:00")
+    expired = dict(id="old", source="worker-a", until="2030-01-02T08:00:00+08:00")
+    write([ask, alert, dict(alert, dedupe_key="urgent", severity="critical"),
+           dict(alert, dedupe_key="other", owner="synthetic-ops"),
+           dict(alert, dedupe_key="log", source="worker-b")])
+    rules = [phone, dict(id="log", action="suppress", dedupe_key="log"),
+             dict(id="review", action="defer", min_severity="high", kind="risk_alert",
+                  outcome="RISK_ALERT", reason="review later"),
+             dict(id="fallback", source="worker-a", action="suppress")]
+    report = run_policy(mutes=[expired, mute, dict(id="second", dedupe_key="alert")], rules=rules)
+    expect(report["expired_mutes"] == [expired] and report["counts"]["expired_mutes"] == 1, "expiry")
+    expect(keys("muted") == ["alert"] and report["muted"][0]["matched_rule"] == "maintenance"
+           and report["muted"][0]["reason"] == "muted_by_policy", "first active mute")
+    expect(keys("interrupt") == ["ask"] and report["interrupt"][0]["channel"] == "phone"
+           and keys("defer") == ["urgent", "other"] and report["defer"][0]["reason"] == "review later"
+           and keys("suppressed") == ["log"] and report["suppressed"][0]["reason"] == "suppressed_by_policy",
+           "rule order or AND matching")
+    text = cli("triage", path, "--policy", policy, "--now", now)
+    expect("EXPIRED_MUTES (1)" in text and "old expired" in text and "MUTED (1)" in text, text)
+
+    write([dict(alert, severity="critical"), dict(ask, dedupe_key="unknown", occurred_at="?"),
+           dict(ask, dedupe_key="b", occurred_at="20300101"), dict(ask, dedupe_key="a", occurred_at="20300101"),
+           dict(ask, dedupe_key="older", occurred_at="2030-01-01T00:00:00+01:00"),
+           dict(ask, dedupe_key="high", severity="high", occurred_at="unknown")])
+    report = run_policy(max_interrupts=2)
+    expect(keys("interrupt") == ["high", "older"] and keys("defer") == ["a", "b", "unknown", "alert"]
+           and all(i["reason"] == "interruption_budget_exceeded" for i in report["defer"])
+           and report["noise_reduction_pct"] == 66.7, "budget order")
+    report = run_policy("--max-interrupts", "5", max_interrupts=1)
+    expect(keys("defer") == ["alert"], "budget override")
+
+    value = "合成 <img> [x](url) **a**"
+    summary = value + "\n\x1b[31m"
+    write([dict(ask, summary=summary)])
+    report = run_policy(policy_name=value, rules=[dict(phone, channel=value)])
+    expect(report["interrupt"][0]["summary"] == summary, "raw JSON")
+    markdown = cli("triage", path, "--policy", policy, "--format", "markdown")
+    expect(markdown.startswith("## ") and "\x1b" not in markdown and "<img>" not in markdown
+           and markdown.count(r"合成 \<img\> \[x\]\(url\) \*\*a\*\*") == 3, markdown)
+    example = ROOT / "examples/policy.example.json"
+    report = json.loads(cli("triage", ROOT / "fixtures/events.jsonl", "--policy", example, "--now", now, "--json"))
+    expect(report["policy"] == "synthetic-ops" and report["interrupt"][0]["matched_rule"] == "release",
+           "example policy")
+
+
+def test_triage_errors(path, risk):
+    policy = path.with_suffix(".policy")
+    args = ("triage", path, "--policy", policy)
+    quiet = dict(start="23:00", end="08:00")
+    mute = dict(id="test", source="worker-a")
+    rule = dict(mute, action="interrupt")
+    path.write_text(json.dumps(risk), encoding="utf-8")
+    policy.write_bytes(b'{"schema_version":1.0,"max_interrupts":2e0}')
+    report = json.loads(cli(*args, "--format", "json", "--json"))
+    expect(type(report["max_interrupts"]) is int and report["max_interrupts"] == 2, "integer policy")
+    cli(*args, "--format", "text", "--format", "text")
+    for raw in (
+        b"{", b"{}", b"[]", b"\xff", b'{"schema_version":true}', b'{"schema_version":NaN}',
+        b'{"schema_version":1,"max_interrupts":1,"max_interrupts":20}',
+        b'{"schema_version":1,"rules":[{"id":"r","source":"a","action":"defer","action":"interrupt"}]}',
+        b'{"schema_version":1,"mutes":[{"id":"m","source":"a","source":"b"}]}',
+        b'{"schema_version":1,"max_interrupts":2.00000000000000000001}',
+        b'{"schema_version":1,"max_interrupts":Infinity}',
+    ):
+        policy.write_bytes(raw)
+        expect_error(*args)
+    schema = json.loads((ROOT / "schema/inbox-policy.schema.json").read_text(encoding="utf-8"))
+    expect(schema["$defs"]["text"]["pattern"] == mod.POLICY_TEXT.pattern, "policy text schema drift")
+    for value in ("\ufeff", "\u0085", "\u001c", "\x7f", "\x00", "\n", "\t", "\r"):
+        expect(not mod.policy_text(value) and not mod.policy_text("a" + value), "control in policy")
+    expect(not mod.policy_text("\u00a0\u2003\u3000") and mod.policy_text("\u2003合成"), "policy spaces")
+    for settings in (
+        dict(policy_name="\x1b[31m"), dict(rules=[dict(rule, id="\x1b[31mreview")]),
+        dict(mutes=[dict(id="mute", task_ref_prefix="\x00")]), dict(policy_name="\ufeff"),
+        dict(rules=[dict(rule, reason="a\u0085")]), dict(mutes=[dict(mute, id="\u001c")]),
+        dict(rules=[dict(rule, channel="a\tb")]),
+        dict(max_interrupts=2.5), dict(max_interrupts=0.0), dict(max_interrupts=-1.0),
+        dict(max_interrupts=False), dict(max_interrupts="2"),
+        dict(extra=True), dict(policy_name=" "), dict(policy_name="x" * 121),
+        dict(max_interrupts=0), dict(max_interrupts=True), dict(max_interrupts=1.5),
+        dict(mutes=[mute, mute]), dict(rules=[rule, rule]), dict(mutes=[dict(id="blank")]),
+        dict(rules=[dict(id="blank", action="interrupt")]), dict(rules=[mute]),
+        dict(mutes=[rule]), dict(rules=[dict(rule, max_severity="high")]),
+        dict(mutes=[dict(mute, until="2030-02-29")]), dict(mutes=[dict(mute, until="2030-01-01T01:01:01.1234567")]),
+        dict(rules=[dict(rule, kind=[])]), dict(rules=[dict(rule, channel="")]),
+        dict(rules=[dict(rule, action="send")]), dict(rules=[dict(rule, outcome="SUPPRESS")]),
+    ):
+        policy.write_text(json.dumps(dict(schema_version=1, **settings)), encoding="utf-8")
+        expect_error(*args)
+    for change in (dict(start="1:00"), dict(end="24:00"), dict(start="１２:00"), dict(start="08:00"),
+                   dict(timezone="local"), dict(timezone="+24"), dict(timezone="-0160"), dict(extra=True),
+                   dict(allow_kinds=["info", "info"]), dict(allow_severities=[{}])):
+        policy.write_text(json.dumps(dict(schema_version=1, quiet_hours={**quiet, **change})), encoding="utf-8")
+        expect_error(*args)
+    expect_error("triage")
+    expect_error("triage", "-", "-")
+    for flags in (("--now", "bad"), ("--policy", path.parent), ("--format", "markdown", "--json"),
+                  ("--format", "json", "--format", "text"), ("--json", "--format=text", "--format=json")):
+        expect_error("triage", path, *flags)
+    for value in ("0", "-1", "1.5", "1_0", "true"):
+        expect_error("triage", path, "--max-interrupts", value)
+
+    stream = b"\xff\n" + json.dumps(risk).encode() + b"\n"
+    path.write_bytes(stream)
+    for source in (path, "-"):
+        proc = subprocess.run([sys.executable, SCRIPT, "triage", source, "--json"],
+                              input=stream if source == "-" else None, capture_output=True)
+        expect(proc.returncode == 1 and not proc.stderr, f"UTF-8 recovery: {proc}")
+        report = json.loads(proc.stdout.decode("utf-8"))
+        expect(report["invalid"] == [dict(input=str(source), line=1, errors=["utf8"])]
+               and report["interrupt"][0]["line"] == 2 and report["counts"]["raw_events"] == 2,
+               "lost event after invalid UTF-8")
+    if os.name == "posix":
+        filename = os.fsencode(path) + b"\xff"
+        with open(filename, "wb") as output:
+            output.write(stream)
+        report = json.loads(cli("triage", filename, "--json", code=1))
+        for group in ("by_input", "invalid", "errors", "interrupt"):
+            expect(report[group][0]["input"] == str(path) + r"\xff", "escaped filename")
+        for fmt in ("text", "markdown"):
+            cli("triage", filename, "--format", fmt, code=1)
+        expect_error("triage", path, "--policy", filename)
+
+    path.write_bytes(b"\n{\n{}\n" + json.dumps(risk).encode() + b"\n\xff")
+    report = json.loads(cli("triage", path, path.parent, "-", "--json", code=1, stdin=json.dumps(risk)))
+    expect(report["status"] == "invalid" and report["counts"]["invalid"] == 4
+           and report["counts"]["valid_events"] == 2 and report["counts"]["duplicates"] == 1
+           and [i["line"] for i in report["invalid"]] == [2, 3, 5], "partial triage")
+    expect(report["errors"] == [dict(input=str(path), line=5, errors=["utf8"]),
+                                dict(input=str(path.parent), line=1, errors=["read"])], "input errors")
+    expect(json.loads(cli("triage", "-", "--json", stdin="\n"))["noise_reduction_pct"] == 0.0, "empty")
+
+
 def main():
     decision = load("decision-required.json")
     waiting = load("internal-waiting.json")
@@ -691,6 +883,8 @@ def main():
         test_adapters(path)
         test_diff(path, decision, risk, completion)
         test_diff_boundaries(path, decision)
+        test_triage(path, decision, risk, completion)
+        test_triage_errors(path, risk)
 
     print("ATTENTION_INBOX_TEST_OK")
 

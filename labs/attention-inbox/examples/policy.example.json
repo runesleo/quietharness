@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "policy_name": "synthetic-ops",
+  "quiet_hours": {
+    "start": "23:00",
+    "end": "08:00",
+    "timezone": "+08:00",
+    "allow_severities": ["critical"],
+    "allow_kinds": ["failure"]
+  },
+  "mutes": [
+    {
+      "id": "synthetic-maintenance",
+      "source": "worker-a",
+      "task_ref_prefix": "synthetic-test-",
+      "max_severity": "medium",
+      "until": "2030-01-03T08:00:00+08:00",
+      "reason": "Synthetic maintenance window"
+    }
+  ],
+  "rules": [
+    {"id": "release", "gate_id": "publish_release", "action": "interrupt", "channel": "phone"},
+    {"id": "review", "severity": "medium", "action": "defer", "channel": "daily-digest"}
+  ],
+  "max_interrupts": 2
+}
