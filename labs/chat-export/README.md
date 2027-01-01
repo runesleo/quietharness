@@ -29,6 +29,14 @@ rg -l "上次那个部署问题" ~/.local/share/chat-export
 
 重复运行只处理有变化的会话（按文件修改时间和大小记水位），可以放进你自己的定时任务。`--full` 忽略水位全部重导。
 
+## 可选的结构化归档
+
+设置环境变量 `CHAT_EXPORT_V2=1` 后，导出器对新写入的会话同时生成同名的 `.chat.jsonl` 和 Markdown 阅读副本。增量导出跳过的旧文件不会自动迁移。已有配对的文件在下次写入时继续双写。两个文件分别原子替换，不能保证同时更新。
+
+搜索、统计、时间线、dossier 和审计优先读取 JSONL。损坏或重复编号的记录会被隔离，其他有效轮次保留原编号。阅读副本缺失或过期会告警。结构化文件丢失时，带版本标记的副本不会被当作旧档。字节相同的 JSONL 副本只计一次，审计保留重复证据。同一 ID 有不同内容时分别保留。
+
+旧 Markdown 遇到多个轮次竞争同一答复，或完整问答两侧都缺轮时，无法确定归属的片段仍可通过全文搜索找到。命中项返回 `role=unknown` 和 `turn=null`，按用户或助手筛选时略过。统计和 dossier 只使用可归属的消息。
+
 ## 搜索和摘录
 
 在 `labs/chat-export` 下运行 `scripts/search.py`（Python 3.9+，仅标准库）。它只读已导出的 Markdown，结果打印到标准输出，不建索引、不更新水位、也不打开源数据库。默认目录是 `~/.local/share/chat-export`，可用 `--root` 或 `--dest` 改成自己的归档目录。根路径不能包含符号链接。扫描时跳过符号链接、无法读取或无法识别的文件，并在摘要中报告数量。
@@ -182,6 +190,8 @@ python3 labs/chat-export/tests/run.py
 测试只用临时生成的假数据，不读你的真实聊天记录。
 
 ## English summary
+
+Set `CHAT_EXPORT_V2=1` to write a .chat.jsonl authority beside the Markdown view for newly exported sessions. Unchanged archives are not migrated. Search, stats, audit, timeline and dossier read structured records first and isolate damaged turns. A marked view cannot replace missing structured data. Identical JSONL copies count once outside audit. Ambiguous legacy text remains searchable as `unknown` and is excluded from speaker filters.
 
 Exports local Claude Code, Codex, Cursor and Grok Bot (macOS app) chat history to one Markdown file per conversation under `~/.local/share/chat-export/`, so any agent can search past conversations with `rg` or a full-text index. Stdlib-only, read-only, incremental, with best-effort credential redaction. Run `python3 scripts/export_all.py --dry-run` first. This skips Markdown and watermark writes, though SQLite reads may create sidecar files. Chat logs are retrieval hints, not the source of truth.
 

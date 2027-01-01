@@ -306,6 +306,11 @@ Help a first-time user complete one task safely without a walkthrough from the a
 
 Verify the same revision against these checks. Where a candidate already exists, test it before starting another implementation.
 
+### Chat Export lab
+
+- [x] Verify gap recovery, ambiguity reporting and structured archive support in search, stats, audit, timeline and dossier using synthetic sessions.
+- [ ] Measure large archive reads and test recovery from interrupted two-file writes before wider adoption. Markdown remains the default. See [Chat Export](labs/chat-export/README.md).
+
 ### Next
 
 Expand to three independent users and check for repeat use one week later.

@@ -144,7 +144,17 @@ class Audit:
                                       message=message, **detail))
             self.totals[severity] += 1
 
-    def inspect(self, where, data):
+    @staticmethod
+    def markdown_header(text):
+        stats.validate_header(text)
+        header, body = text[4:].split("\n---\n", 1)
+        meta = {}
+        for line in header.split("\n"):
+            key, value = line.split(": ", 1)
+            meta[key] = value.strip()
+        return "\0" not in text, meta, header, body
+
+    def inspect(self, where, data, structured=False, view=None):
         try:
             text = data.decode("utf-8-sig")
             utf8 = True
@@ -154,15 +164,37 @@ class Audit:
             utf8 = False
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         meta = {}
+        parsed = Counter()
         try:
-            stats.validate_header(text)
-            header, body = text[4:].split("\n---\n", 1)
-            for line in header.split("\n"):
-                key, value = line.split(": ", 1)
-                meta[key] = value.strip()
-            valid = "\0" not in text
+            if structured:
+                meta, turns = search.parse_v2(data, parsed, view)
+                valid = True
+            else:
+                valid, meta, header, body = self.markdown_header(text)
         except ValueError:
             valid = False
+        if structured:
+            # Include escaped content and malformed lines, never emit values.
+            decoded = []
+            for raw in data.split(b"\n"):
+                try:
+                    obj = search._record(raw)
+                    values = []
+                    pending = [obj]
+                    while pending:
+                        item = pending.pop()
+                        if isinstance(item, dict):
+                            pending.extend(reversed(list(item.values())))
+                        elif isinstance(item, list):
+                            pending.extend(reversed(item))
+                        elif isinstance(item, str):
+                            values.append(item)
+                    decoded.append("\n".join(values))
+                except ValueError:
+                    decoded.append(raw.decode("utf-8", "replace"))
+            text = "\n".join(decoded)
+            if view is not None and (not valid or parsed["missing_or_stale_views"]):
+                text += "\n" + view[:MAX_FILE_BYTES].decode("utf-8", "replace")
         meta.setdefault("source", "")
         stamp = search.parse_timestamp(meta.get("timestamp", ""))
         if not search.matches_filters(meta, stamp, self.args):
@@ -188,10 +220,13 @@ class Audit:
                      "Possible exposed credential" if secret else "Possible personal data", line=line)
         if not utf8:
             self.add(where, "integrity", "error", "invalid_utf8", "Cannot decode as UTF-8")
+        if not valid and not structured and search.is_view(text):
+            self.add(where, "integrity", "error", "missing_authoritative_files", "Missing structured archive")
+            return
         if not valid:
             self.add(where, "integrity", "error", "invalid_header", "Invalid export header or NUL byte")
             return
-        if not utf8 or self.args.checks.isdisjoint({"integrity", "duplicates"}):
+        if (not structured and not utf8) or self.args.checks.isdisjoint({"integrity", "duplicates"}):
             return
         for key in ("session_id", "source", "timestamp"):
             if not meta.get(key):
@@ -199,8 +234,18 @@ class Audit:
         if meta.get("timestamp") and not stamp:
             self.add(where, "integrity", "error", "invalid_timestamp", "Unparseable timestamp")
 
-        turns, number = search.parse_turns(body)
-        complete = self.integrity(where, meta, body, header.count("\n") + 4, turns, number)
+        if structured:
+            for key in parsed:
+                code = "incomplete_session" if key == "incomplete_sessions" else key
+                self.add(where, "integrity", "warn", code, "Check structured archive", count=parsed[key])
+            if meta["skipped_turns"]:
+                self.add(where, "integrity", "info", "skipped_turn", "Skipped turns", count=meta["skipped_turns"])
+            if not turns:
+                self.add(where, "integrity", "warn", "empty_session", "No recovered turns")
+            complete = bool(turns) and not parsed["incomplete_sessions"] and not meta["skipped_turns"]
+        else:
+            turns, number = search.parse_turns(body, meta.get("turns"))
+            complete = self.integrity(where, meta, body, header.count("\n") + 4, turns, number)
         if "duplicates" in self.args.checks:
             if meta["source"] and meta.get("session_id"):
                 key = json.dumps([meta["source"], meta["session_id"]])
@@ -288,7 +333,11 @@ class Audit:
                         continue
                     if data is not None:
                         self.totals["files_scanned"] += 1
-                        self.inspect(where, data)
+                        structured = path.name.endswith(".chat.jsonl")
+                        view = search.view_bytes(path, directory, MAX_FILE_BYTES) if structured else None
+                        if view is not None and len(view) > MAX_FILE_BYTES:
+                            self.add(where, "integrity", "error", "oversized_view", "View exceeds limit")
+                        self.inspect(where, data, structured, view)
 
         for (code, fingerprint), files in self.groups.items():
             if len(files) > 1:
@@ -323,7 +372,7 @@ def display(report, markdown):
 def main(argv=None):
     parser = dossier.Parser(description=__doc__, allow_abbrev=False)
     parser.set_defaults(cwd=[], no_redact=False, mask_pii=False)
-    parser.add_argument("paths", nargs="*", metavar="PATH", help="archive directories or Markdown files")
+    parser.add_argument("paths", nargs="*", metavar="PATH", help="archive directories, Markdown or .chat.jsonl files")
     parser.add_argument("--source", action="append", default=[], help="repeat or separate by commas")
     parser.add_argument("--since", help="inclusive UTC date or ISO timestamp")
     parser.add_argument("--until", help="inclusive UTC date or ISO timestamp")

@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import DEST_ROOT, Watermark, file_sig, group_turns, render  # noqa: E402
+from common import DEST_ROOT, Watermark, file_sig, group_turns, write_archive  # noqa: E402
 
 SRC = Path.home() / ".claude/projects"
 DEST = DEST_ROOT / "claude"
@@ -78,9 +78,9 @@ def main(argv=None):
             if not args.dry_run:
                 args.dest.mkdir(parents=True, exist_ok=True)
                 date = (meta.get("timestamp") or "")[:10] or "undated"
-                (args.dest / f"{date}-{f.stem}.md").write_text(render(
+                write_archive((args.dest / f"{date}-{f.stem}.md"),
                     "claude", meta.get("session_id") or f.stem, turns, title=meta.get("title", ""),
-                    timestamp=meta.get("timestamp") or "", cwd=meta.get("cwd") or "", source_file=str(f)), encoding="utf-8")
+                    timestamp=meta.get("timestamp") or "", cwd=meta.get("cwd") or "", source_file=str(f))
             written += 1
         else:
             empty += 1

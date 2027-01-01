@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 
 import common
+import search
 from search import ISO, archive_files, fields, matches_filters, parse_markdown, parse_timestamp
 
 CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
@@ -180,16 +181,31 @@ class Cleaner:
 def select(args, warnings, inputs, summary):
     requested = set(args.session)
     missing = requested.copy()
-    for path in archive_files(args.root, warnings):
+    seen = set()
+    for path in archive_files(args.root, warnings, structured=True):
+        structured = path.name.endswith(".chat.jsonl")
+        if structured:
+            try:
+                view = search.view_path(path).lstat()
+                inputs.add((view.st_dev, view.st_ino))
+            except OSError:
+                pass
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, encoding="utf-8-sig") as stream:
+            with os.fdopen(fd, "rb") as stream:
                 info = os.fstat(fd)
                 inputs.add((info.st_dev, info.st_ino))
                 if not stat.S_ISREG(info.st_mode):
                     raise ValueError
                 parsed = Counter()
-                meta, turns = parse_markdown(stream.read(), parsed)
+                if structured:
+                    meta, turns = search.parse_v2(stream.read(), parsed, search.view_bytes(path))
+                else:
+                    text = stream.read().decode("utf-8-sig")
+                    if search.is_view(text):
+                        warnings["missing_authoritative_files"] += 1
+                        raise ValueError
+                    meta, turns = parse_markdown(text, parsed)
                 warnings.update(parsed)
                 meta["incomplete"] = bool(parsed["incomplete_sessions"])
         except (OSError, ValueError):
@@ -197,14 +213,17 @@ def select(args, warnings, inputs, summary):
             continue
         relative = str(path.relative_to(args.root))
         keys = (meta["session_id"], relative)
-        missing.difference_update(keys)
-        if requested and requested.isdisjoint(keys):
+        selectors = (*keys, str(search.view_path(path).relative_to(args.root))) if structured else keys
+        missing.difference_update(selectors)
+        if requested and requested.isdisjoint(selectors):
             continue
         stamp = parse_timestamp(meta["timestamp"])
         if not matches_filters(meta, stamp, args):
             continue
         if not all(any(p.search(value) for _, _, value in fields(meta, turns, "all"))
                    for p in args.patterns):
+            continue
+        if search.repeated_copy(turns, seen, warnings):
             continue
         summary["sessions_matched"] += 1
         yield stamp, keys, meta, turns[:args.max_turns or None]

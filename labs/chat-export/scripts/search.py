@@ -6,6 +6,9 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
 
 import argparse
+import heapq
+import io
+import stat
 import json
 import os
 import re
@@ -82,10 +85,15 @@ def parse_markdown(text, warnings=None):
             title.encode("utf-8")  # Reject unpaired surrogates before printing.
             meta["title"] = title
 
-    turns, number = parse_turns(body)
-    if not turns and (number or declared != "0"):
+    turns, number = parse_turns(body, declared)
+    if turns.unknown:
+        meta["ambiguous"] = True
+        if warnings is not None:
+            warnings["ambiguous_sessions"] += 1
+            warnings["ambiguous_spans"] += len(turns.unknown)
+    if not turns and not turns.unknown and (number or declared != "0"):
         raise ValueError("no complete chat turns")
-    if len(turns) != number or (declared is not None and declared != str(number)):
+    if turns.unknown or len(turns) != number or (declared is not None and declared != str(number)):
         if warnings is not None:
             warnings["incomplete_sessions"] += 1
     meta["turns"] = len(turns)
@@ -93,27 +101,182 @@ def parse_markdown(text, warnings=None):
     return meta, turns
 
 
-def parse_turns(body):
-    """Recover complete blocks and count sequential headings even in broken sessions."""
+def _user_start(lines, i):
+    start = i + 1
+    while start < len(lines) and not lines[start].strip():
+        start += 1
+    if start < len(lines) and lines[start] == "**User:**":
+        return start + 1
+    return None
+
+
+def _ordinal(heading):
+    digits = heading[1]
+    # Reject noncanonical or oversized numbers before integer conversion.
+    if digits.startswith("0") or len(digits) > len(str(sys.maxsize)):
+        return 0
+    return int(digits)
+
+
+def _separate_block(lines, i, heading):
+    # common.render puts a blank line between turns and before the user label.
+    # A heading in the middle of a message is too weak to infer a missing turn.
+    return (not i or not lines[i - 1].strip()) and (
+        heading[2] is not None or (i + 1 < len(lines) and not lines[i + 1].strip())
+    )
+
+
+def _recovery_points(lines):
+    """Order possible starts by turn number, breaking ties by line number."""
+    candidates = []
+    pending = []
+    for i, line in outside_fences(lines):
+        if line == "**Assistant:**":
+            candidates.extend(pending)
+            pending.clear()
+            continue
+        heading = TURN.fullmatch(line)
+        if not heading:
+            continue
+        ordinal = _ordinal(heading)
+        if not ordinal or not _separate_block(lines, i, heading):
+            continue
+        if heading[2]:
+            candidates.append((ordinal, i))
+        elif _user_start(lines, i) is not None:
+            # Keep competing starts until the reply. A quoted Turn 42 must
+            # not hide the real Turn 2 that follows it before that reply.
+            pending.append((ordinal, i))
+    heapq.heapify(candidates)
+    return candidates
+
+
+class ParsedTurns(list):
+    """Keep unresolved text out of serializable metadata and speaker fields."""
+    def __init__(self):
+        super().__init__()
+        self.unknown = []
+
+
+def _conflicts(lines, declared):
+    # Only canonical, unfenced blocks can compete. A stale count cannot
+    # invalidate a lone jump. Use it to exclude out-of-range examples when
+    # there is also an in-range start (legacy Turn 42 regression).
+    limit = int(declared) if declared and re.fullmatch(r"[1-9][0-9]{0,18}", declared) else None
+    blocks = []
+    for i, line in outside_fences(lines):
+        if line == "**Assistant:**" and blocks and (not blocks[-1][3] or (
+                not lines[i-1].strip() and i+2 < len(lines)
+                and not lines[i+1].strip() and lines[i+2].strip())):
+            blocks[-1][3] += 1
+        heading = TURN.fullmatch(line)
+        if not heading or not _separate_block(lines, i, heading):
+            continue
+        n = _ordinal(heading)
+        if n and (heading[2] or _user_start(lines, i) is not None):
+            blocks.append([i, n, bool(heading[2]), 0])
+
+    # A cluster ends at a real reply or a skipped turn. Multiple starts
+    # sharing one answer cannot independently establish their speakers.
+    groups, pending = [], []
+    for block in blocks:
+        pending.append(block)
+        if block[2] or block[3]:
+            valid = [b for b in pending if not limit or b[1] <= limit]
+            groups.append(valid or pending)
+            pending = []
+    # When all declared ordinals exist in order, an out-of-range
+    # example between them is literal text, not a reversed sequence.
+    if limit and len(groups) > limit:
+        bounded = [g for g in groups if g[0][1] <= limit]
+        if len(bounded) == limit and all(len(g) == 1 and g[0][1] == n
+                                         for n, g in enumerate(bounded, 1)):
+            groups = bounded
+    # Merge overlapping or reversed ordinal ranges, including fully
+    # formed duplicate examples. Never choose the smallest candidate.
+    stack = []
+    for group in groups:
+        lo, hi = min(b[1] for b in group), max(b[1] for b in group)
+        start = group[0][0]
+        conflict = len(group) > 1 or group[-1][3] > 1
+        while stack and stack[-1][2] >= lo:
+            start, prev_lo, prev_hi, _ = stack.pop()
+            lo, hi = min(lo, prev_lo), max(hi, prev_hi)
+            conflict = True
+        stack.append((start, lo, hi, conflict))
+    cursor = 0
+    # A complete example between two gaps has the same bytes as an
+    # isolated surviving turn. Skipped records have no speaker to infer.
+    for j, (start, lo, hi, conflict) in enumerate(stack):
+        isolated = (0 < j < len(stack)-1 and stack[j-1][2]+1 < lo
+                    and hi+1 < stack[j+1][1] and not TURN.fullmatch(lines[start])[2])
+        if conflict or isolated:
+            stop = stack[j+1][0] if j+1 < len(stack) else len(lines)
+            while cursor < len(blocks) and blocks[cursor][0] < start:
+                cursor += 1
+            ids = set()
+            while cursor < len(blocks) and blocks[cursor][0] < stop:
+                ids.add(blocks[cursor][1])
+                cursor += 1
+            yield start, stop, sorted(ids)
+
+
+def parse_turns(body, declared=None):
+    lines = body.split("\n")
+    result = ParsedTurns()
+    offset = number = 0
+    for start, stop, ids in _conflicts(lines, declared):
+        certain, number = _parse_blocks("\n".join(lines[offset:start]), declared)
+        result.extend(certain)
+        result.unknown.append(("\n".join(lines[start:stop]), ids))
+        offset = stop
+    certain, number = _parse_blocks("\n".join(lines[offset:]), declared)
+    result.extend(certain)
+    # Preserve audit.py's two-value interface and exclude ambiguous sessions
+    # from complete-content deduplication even if a declared count matches.
+    return result, number if not result.unknown else -1
+
+
+def _parse_blocks(body, declared=None):
+    """Return complete blocks and the last ordinal, so gaps still signal an incomplete session."""
     lines = body.split("\n")
     turns = []
     number = 0
     user = assistant = None
+    candidates = None
+    recovered = False
     for i, line in outside_fences(lines):
         heading = TURN.fullmatch(line)
-        if heading and heading[1] == str(number + 1):
+        if heading:
+            ordinal = _ordinal(heading)
+            if ordinal <= number:
+                continue
+            jump = ordinal > number + 1
+            # Keep a recovered question intact through its first reply marker,
+            # including an embedded next-number heading and user label.
+            if user is not None and assistant is None and (recovered or jump):
+                continue
+            if jump and number and len(turns) == number and declared == str(number):
+                # A complete export can end with a quoted example.
+                continue
+            if jump or (recovered and assistant is not None):
+                if candidates is None:
+                    candidates = _recovery_points(lines)
+                # Prefer the smallest remaining forward step. Both cursors
+                # only advance, so discard each stale candidate at most once.
+                while candidates and (candidates[0][0] <= number or candidates[0][1] < i):
+                    heapq.heappop(candidates)
+                if not candidates or candidates[0] != (ordinal, i):
+                    continue
+            recovered = jump
             if assistant is not None:
                 turns[-1]["assistant"] = "\n".join(lines[assistant:i]).strip()
-            number += 1
+            number = ordinal
             user = assistant = None
             if heading[2]:
                 turns.append({"turn": number, "skipped": True})
             else:
-                start = i + 1
-                while start < len(lines) and not lines[start].strip():
-                    start += 1
-                if start < len(lines) and lines[start] == "**User:**":
-                    user = start + 1
+                user = _user_start(lines, i)
         elif user is not None and assistant is None and line == "**Assistant:**":
             turns.append({"turn": number, "skipped": False,
                           "user": "\n".join(lines[user:i]).strip()})
@@ -123,7 +286,120 @@ def parse_turns(body):
     return turns, number
 
 
-def archive_files(root, warnings):
+def _record(raw):
+    def unique(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError("duplicate key")
+        return dict(pairs)
+    try:
+        obj = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+        if not isinstance(obj, dict):
+            raise ValueError("expected record")
+        json.dumps(obj, ensure_ascii=False).encode()
+        return obj
+    except RecursionError as exc:
+        raise ValueError("invalid nesting") from exc
+
+
+def is_view(text):
+    normalized = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    header = normalized[4:].partition("\n---\n")[0]
+    return normalized.startswith("---\n") and bool(re.search(r"(?m)^archive_version:", header))
+
+
+def repeated_copy(turns, copies, warnings):
+    # Only byte-identical structured archives. Never conflate edits, different
+    # sources or distinct damaged records with the same surviving messages.
+    key = getattr(turns, "archive_digest", None)
+    if key is None:
+        return False
+    if key in copies:
+        warnings["duplicate_copies"] += 1
+        return True
+    copies.add(key)
+    return False
+
+
+def view_path(path):
+    return path.with_name(path.name[:-len(".chat.jsonl")] + ".md")
+
+
+def view_bytes(path, directory=None, limit=None):
+    view = view_path(path)
+    try:
+        fd = os.open(view if directory is None else view.name,
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                return stream.read(-1 if limit is None else limit + 1)
+    except OSError:
+        pass
+    return None
+
+
+def parse_v2(data, warnings, view):
+    import hashlib
+    with io.BytesIO(data) as stream:
+        h = _record(next(stream, b""))
+        keys = ("session_id", "source", "timestamp", "title", "cwd", "source_file")
+        if (h.get("type") != "session" or h.get("version") != 2
+                or type(h.get("version")) is not int or type(h.get("turns")) is not int or h["turns"] < 0
+                or not all(isinstance(h.get(k), str) for k in keys)
+                or not h["source"] or not h["session_id"]):
+            raise ValueError("bad v2 header")
+        meta = {k: h[k] for k in keys}
+        records, seen = {}, set()
+        damaged = 0
+        for raw in stream:
+            try:
+                r = _record(raw)
+                n = r.get("turn")
+                if r.get("type") != "turn" or type(n) is not int or not 1 <= n <= h["turns"]:
+                    raise ValueError("bad ordinal")
+                if n in seen:
+                    records.pop(n, None)
+                    raise ValueError("duplicate ordinal")
+                seen.add(n)
+                if r.get("skipped") is True and set(r) == {"turn", "type", "skipped"}:
+                    records[n] = dict(turn=n, skipped=True)
+                elif (isinstance(r.get("user"), str) and isinstance(r.get("assistant"), list)
+                      and r["user"].strip() and r["assistant"]
+                      and all(isinstance(v, str) and v.strip() for v in r["assistant"])
+                      and set(r) == {"type", "turn", "user", "assistant"}):
+                    records[n] = dict(turn=n, skipped=False, user=r["user"],
+                                      assistant="\n\n".join(r["assistant"]))
+                else:
+                    raise ValueError("bad message")
+            except ValueError:
+                damaged += 1
+    if damaged:
+        warnings["invalid_records"] += damaged
+    if damaged or len(records) != h["turns"]:
+        warnings["incomplete_sessions"] += 1
+    if view is None or hashlib.sha256(view).hexdigest() != h.get("view_sha256"):
+        warnings["missing_or_stale_views"] += 1
+    turns = ParsedTurns()
+    turns.archive_digest = hashlib.sha256(data).digest()
+    turns.extend(records[n] for n in sorted(records))
+    meta.update(turns=len(turns), skipped_turns=sum(t["skipped"] for t in turns), archive_version=2)
+    return meta, turns
+
+
+def read_v2(path, warnings):
+    return parse_v2(path.read_bytes(), warnings, view_bytes(path))
+
+
+def read_search_archive(path, warnings):
+    if path.name.endswith(".chat.jsonl"):
+        return read_v2(path, warnings)
+    text = path.read_text(encoding="utf-8-sig")
+    if is_view(text):
+        warnings["missing_authoritative_files"] += 1
+        raise ValueError("missing v2 data")
+    return parse_markdown(text, warnings)
+
+
+def archive_files(root, warnings, *, structured=False):
     pending = [root]
     while pending:
         directory = pending.pop()
@@ -135,7 +411,11 @@ def archive_files(root, warnings):
                             warnings["symlinks"] += 1
                         elif entry.is_dir(follow_symlinks=False):
                             pending.append(Path(entry.path))
+                        elif structured and entry.name.endswith(".chat.jsonl") and entry.is_file(follow_symlinks=False):
+                            yield Path(entry.path)
                         elif entry.name.lower().endswith(".md") and entry.is_file(follow_symlinks=False):
+                            if structured and os.path.lexists(Path(entry.path).with_suffix(".chat.jsonl")):
+                                continue
                             yield Path(entry.path)
                     except OSError:
                         warnings["unreadable_entries"] += 1
@@ -172,7 +452,17 @@ def find_matches(meta, turns, args):
         return []
     found = set()
     matches = []
-    for number, role, content in fields(meta, turns, args.role):
+    def searchable():
+        yield from fields(meta, turns, args.role)
+        # Other consumers (stats and dossier) require actual speakers only.
+        if args.role == "all":
+            for text, candidates in turns.unknown:
+                yield None, "unknown", text
+
+    unknown = iter(turns.unknown)
+    for number, role, content in searchable():
+        if role == "unknown":
+            candidates = next(unknown)[1]
         first, stop, count = len(content), 0, 0
         for index, pattern in enumerate(args.patterns):
             for hit in pattern.finditer(content):
@@ -186,6 +476,8 @@ def find_matches(meta, turns, args):
             start = max(0, min(first - before, len(content) - width))
             snippet = " ".join(content[start:start + width].split())
             matches.append(dict(turn=number, role=role, snippet=snippet, match_count=count))
+            if role == "unknown":
+                matches[-1].update(ambiguous=True, candidate_turns=candidates)
     return matches if len(found) == len(args.patterns) else None
 
 
@@ -196,16 +488,19 @@ def search(args):
                  total_turns=0, skipped_turns=0, skipped_files=0)
     results = []
     dates = []
-    for path in archive_files(args.root, warnings):
+    copies = set()
+    for path in archive_files(args.root, warnings, structured=True):
         stats["total_files_scanned"] += 1
         try:
-            meta, turns = parse_markdown(path.read_text(encoding="utf-8-sig"), warnings)
+            meta, turns = read_search_archive(path, warnings)
         except (OSError, ValueError):
             stats["skipped_files"] += 1
             warnings["invalid_or_unreadable_files"] += 1
             continue
         stamp = parse_timestamp(meta["timestamp"])
         if not matches_filters(meta, stamp, args):
+            continue
+        if repeated_copy(turns, copies, warnings):
             continue
         matches = find_matches(meta, turns, args)
         if matches is None:
@@ -280,6 +575,8 @@ def display(report, markdown, stats_only):
         for match in result["matches"]:
             if match["role"] != "title":
                 label = f"Turn {match['turn']} [{match['role']}]"
+                if match["role"] == "unknown":
+                    label = "Ambiguous [unknown]"
                 print(("\n> " if markdown else "  ") + f"{label}: {literal(match['snippet'])}")
 
 
