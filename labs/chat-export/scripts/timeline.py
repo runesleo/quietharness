@@ -97,20 +97,20 @@ def scan(args, warnings):
     cleaner = Cleaner(args)
     seen = set()
     for directory, path in stats.archive_inputs(args, warnings):
+        parsed = Counter()
         try:
             if directory is None:
                 raise OSError
             data = audit.read_file(directory, path.name, seen)
             if data is None:
                 continue
-            text = data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
-            stats.validate_header(text)
-            parsed = Counter()
-            meta, turns = search.parse_markdown(text, parsed)
+            meta, turns, _ = stats.decode(directory, path, data, parsed)
+            warnings.update(parsed)
         except audit.OversizedFile:
             warnings["oversized_files"] += 1
             continue
         except (OSError, ValueError):
+            warnings.update(parsed)
             warnings["invalid_or_unreadable_files"] += 1
             continue
         stamp = search.parse_timestamp(meta["timestamp"])
@@ -119,7 +119,9 @@ def scan(args, warnings):
         if not all(any(term in value.casefold() for _, _, value in search.fields(meta, turns, "all"))
                    for term in args.query):
             continue
-        yield extract(meta, turns, stamp, path, bool(parsed), cleaner, args)
+        if search.repeated_copy(turns, seen, warnings):
+            continue
+        yield extract(meta, turns, stamp, path, bool(parsed["incomplete_sessions"]), cleaner, args)
 
 
 def distinguish(items, field):
@@ -346,7 +348,7 @@ def render(args):
 def main(argv=None):
     parser = dossier.Parser(description=__doc__, allow_abbrev=False)
     parser.set_defaults(no_redact=False)
-    parser.add_argument("paths", nargs="*", metavar="PATH", help="archive directories or Markdown files")
+    parser.add_argument("paths", nargs="*", metavar="PATH", help="archive directories, Markdown or .chat.jsonl files")
     parser.add_argument("--source", action="append", default=[], help="repeat or separate by commas")
     parser.add_argument("--cwd", action="append", default=[], help="match any substring, ignoring case")
     parser.add_argument("--query", action="append", default=[], metavar="TERM", help="all literals must match")

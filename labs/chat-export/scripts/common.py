@@ -113,3 +113,43 @@ class Watermark:
         self.path.parent.chmod(0o700)
         if self.path.parent.parent == DEST_ROOT:
             DEST_ROOT.chmod(0o700)
+
+
+def _private_replace(path, data):
+    import tempfile
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(data)
+            f.close()
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def write_archive(path, source, session_id, turns, **metadata):
+    """Opt in on new exports only. Never silently demote an existing v2 pair."""
+    import hashlib
+    sibling = path.with_suffix(".chat.jsonl")
+    if os.environ.get("CHAT_EXPORT_V2") != "1" and not os.path.lexists(sibling):
+        path.write_text(render(source, session_id, turns, **metadata), encoding="utf-8")
+        return
+    meta = {k: redact(str(metadata.get(k) or "")) for k in ("title", "timestamp", "cwd", "source_file")}
+    source, session_id = redact(str(source)), redact(str(session_id))
+    view = render(source, session_id, turns, **meta).replace("---\n", "---\narchive_version: 2\n", 1).encode()
+    header = dict(meta, type="session", version=2, source=source, session_id=session_id,
+                  turns=len(turns), view_sha256=hashlib.sha256(view).hexdigest())
+    rows = [json.dumps(header, ensure_ascii=False)]
+    for n, t in enumerate(turns, 1):
+        answer = "\n\n".join(t["assistant"])
+        row = dict(type="turn", turn=n)
+        if len(t["user"]) + len(answer) > MAX_TURN_CHARS:
+            row["skipped"] = True
+        else:
+            parts = [redact(part) for part in t["assistant"]]
+            safe = redact(answer)
+            # A secret may span streamed replies. Prefer whole-answer redaction.
+            row.update(user=redact(t["user"]), assistant=parts if "\n\n".join(parts) == safe else [safe])
+        rows.append(json.dumps(row, ensure_ascii=False))
+    _private_replace(sibling, ("\n".join(rows) + "\n").encode())
+    _private_replace(path, view)

@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import DEST_ROOT, Watermark, file_sig, group_turns, render  # noqa: E402
+from common import DEST_ROOT, Watermark, file_sig, group_turns, write_archive  # noqa: E402
 
 if platform.system() == "Darwin":
     APP_DB = Path.home() / "Library/Application Support/Cursor/User/globalStorage/state.vscdb"
@@ -93,9 +93,9 @@ def export_cli(cli_root, dest, mark, dry_run):
             when = iso(meta.get("createdAt"))
             if not dry_run:
                 (dest / "cli").mkdir(parents=True, exist_ok=True)
-                (dest / "cli" / f"{when[:10] or 'undated'}-{store.parent.name}.md").write_text(render(
+                write_archive((dest / "cli" / f"{when[:10] or 'undated'}-{store.parent.name}.md"),
                     "cursor-cli", store.parent.name, turns, title=name or "", timestamp=when, cwd=cwd,
-                    source_file=str(store)), encoding="utf-8")
+                    source_file=str(store))
             written += 1
         mark.mark(key, sig)
     return written
@@ -132,9 +132,9 @@ def export_app(app_db, dest, mark, dry_run):
             when = iso(data.get("createdAt"))
             if not dry_run:
                 (dest / "app").mkdir(parents=True, exist_ok=True)
-                (dest / "app" / f"{when[:10] or 'undated'}-{cid}.md").write_text(render(
+                write_archive((dest / "app" / f"{when[:10] or 'undated'}-{cid}.md"),
                     "cursor-app", cid, turns, title=data.get("name") or "", timestamp=when,
-                    source_file=f"{app_db}#{cid}"), encoding="utf-8")
+                    source_file=f"{app_db}#{cid}")
             written += 1
         mark.mark(f"app:{cid}", sig)
     return written

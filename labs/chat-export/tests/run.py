@@ -27,6 +27,7 @@ from test_audit import test_audit  # noqa: E402
 from test_dossier import test_cleaner, test_dossier  # noqa: E402
 from test_stats import test_stats  # noqa: E402
 from test_timeline import test_timeline  # noqa: E402
+from test_structured_readers import test_structured_readers
 
 KEY = "sk-" + "a" * 30
 
@@ -363,6 +364,185 @@ def test_search_turns(home):
            "each recovered turn counts once across roles")
 
 
+def gap_fixture():
+    chat = common.render("codex", "demo", [
+        {"user": "start", "assistant": ["alpha"]},
+        {"user": "next", "assistant": ["beta"]},
+        {"user": "onlyuser", "assistant": ["gamma"]},
+    ])
+    gap = chat[:chat.index("## Turn 2")] + chat[chat.index("## Turn 3"):]
+    return chat, gap
+
+
+def test_search_gap(home):
+    chat, gap = gap_fixture()
+    (home / "gap.md").write_text(gap)
+
+    def hits(role, word):
+        report = json.loads(invoke_search(home, "--root", str(home), "--json", "--role", role, word))
+        expect(report["stats"]["warnings"] == {"incomplete_sessions": 1}, "gap warning")
+        return [(m["turn"], m["snippet"]) for r in report["results"] for m in r["matches"]]
+
+    expect(not hits("assistant", "onlyuser") and hits("user", "onlyuser") == [(3, "onlyuser")],
+           "a missing turn must not move the next question into the previous reply")
+    expect(hits("assistant", "alpha") == [(1, "alpha")] and hits("assistant", "gamma") == [(3, "gamma")],
+           "recovered replies retain their original numbers and boundaries")
+
+    answer = "alpha\n## Turn 9\nnotes\n~~~\n## Turn 7\n**User:**\n**Assistant:**\n~~~"
+    question = "again\n## Turn 1\n**User:**\nagain"
+    jump = gap.replace("alpha", answer).replace("onlyuser", question)
+    jump = jump.replace("## Turn 3", "## Turn 5") + "\n## Turn 6 (skipped: demo)\n"
+    warnings = Counter()
+    meta, turns = search.parse_markdown(jump.replace("\n", "\r\n"), warnings)
+    expect(warnings == {"incomplete_sessions": 1} and meta["skipped_turns"] == 1 and
+           turns == [{"turn": 1, "skipped": False, "user": "start", "assistant": answer},
+                     {"turn": 5, "skipped": False, "user": question, "assistant": "gamma"},
+                     {"turn": 6, "skipped": True}], "gap despite matching count, fences and skipped turn")
+
+    example = "alpha\n## Turn 99 (skipped: demo)\n## Turn 42\n**User:**\nq\n**Assistant:**\na"
+    warnings = Counter()
+    _, turns = search.parse_markdown(chat.replace("alpha", example), warnings)
+    expect(not warnings and turns[0]["assistant"] == example and [t["turn"] for t in turns] == [1, 2, 3],
+           "embedded examples must not displace the next sequential turn")
+
+
+def test_search_gap_examples(home):
+    chat, gap = gap_fixture()
+    reply = "gamma\n## Turn 42\n**User:**\nquotedword\n**Assistant:**\nquotedreply"
+    question = "onlyuser\n## Turn 9\n**User:**\nagain"
+
+    def check(missing, word, example, queries):
+        counts = {"incomplete_sessions": 1} if missing else {}
+        expected = [
+            dict(turn=n, skipped=False, user=q.replace(word, example), assistant=a.replace(word, example))
+            for n, q, a in [(1, "start", "alpha"), (2, "next", "beta"), (3, "onlyuser", "gamma")]
+            if not (missing and n == 2)
+        ]
+        for newline in ("\n", "\r\n"):
+            text = (gap if missing else chat).replace(word, example).replace("\n", newline)
+            warnings = Counter()
+            _, turns = search.parse_markdown(text, warnings)
+            expect(turns == expected and warnings == counts, f"embedded heading changed turns: {example!r}")
+            (home / "demo.md").write_bytes(text.encode("utf-8"))
+            for query in queries:
+                for role in ("user", "assistant"):
+                    output = invoke_search(home, "--root", str(home), "--json", "--role", role, query)
+                    report = json.loads(output)
+                    hits = [(m["turn"], m["role"]) for r in report["results"] for m in r["matches"]]
+                    want = [(t["turn"], role) for t in expected if query in t[role]]
+                    expect(report["stats"]["warnings"] == counts and hits == want,
+                           f"wrong {role} hits or warning for {query!r} in {example!r}")
+
+    # An unfinished example cannot borrow the real next turn's assistant marker.
+    check(False, "alpha", "alpha\n\n## Turn 42\n\n**User:**\n\nquotedword",
+          ("quotedword", "next", "onlyuser", "gamma"))
+    # A recovered question can itself contain the next heading, even with a user marker.
+    for suffix in ("notes", "**User:**\n\nagain"):
+        check(True, "onlyuser", "onlyuser\n\n## Turn 4\n\n" + suffix, ("onlyuser", "gamma"))
+    # Nor should a quoted heading displace the real start when a turn is missing.
+    check(True, "alpha", "alpha\n\n## Turn 42\n\n**User:**\n\nquotedword",
+          ("quotedword", "onlyuser"))
+    for spacer in ("\n", "\n\n"):
+        check(False, "gamma", reply.replace("\n", spacer), ("quotedword",))
+        for number in (4, 9):
+            example = question.replace("Turn 9", f"Turn {number}").replace("\n", spacer)
+            check(True, "onlyuser", example, ("onlyuser", "again"))
+
+    # Compact examples inside a larger jump are not competing blocks.
+    for label in ("\n**User:**\nagain", " (skipped: demo)"):
+        example = "onlyuser\n## Turn 4" + label
+        text = gap.replace("## Turn 3", "## Turn 7").replace("onlyuser", example)
+        warnings = Counter()
+        _, turns = search.parse_markdown(text, warnings)
+        expect(warnings == {"incomplete_sessions": 1} and [t["turn"] for t in turns] == [1, 7]
+               and turns[0]["assistant"] == "alpha" and turns[1]["user"] == example
+               and turns[1]["assistant"] == "gamma", "compact examples must stay in the question")
+
+
+def test_search_ambiguity(home):
+    _, gap = gap_fixture()
+    gap = gap.replace("turns: 3", "turns: 5").replace("## Turn 3", "## Turn 5")
+    marker = "\n\n## Turn 3\n\n**User:**\n\n"
+    for word, example in (("onlyuser", "again"), ("alpha", "quotedword")):
+        for newline in ("\n", "\r\n"):
+            text = gap.replace(word, word + marker + example).replace("\n", newline)
+            (home / "gap.md").write_bytes(text.encode())
+            warnings = Counter()
+            meta, turns = search.parse_markdown(text, warnings)
+            expect(warnings == dict(incomplete_sessions=1, ambiguous_sessions=1, ambiguous_spans=1)
+                   and meta["ambiguous"] and len(turns) == 1 and turns[0]["assistant"] == "alpha",
+                   "preserve the unambiguous prefix only")
+            for token in ("onlyuser", example, "gamma"):
+                for role in ("all", "assistant", "user"):
+                    data = json.loads(invoke_search(home, "--root", str(home), "--json",
+                                                    "--role", role, token))
+                    hits = [m for r in data["results"] for m in r["matches"]]
+                    if role == "all":
+                        expect(len(hits) == 1 and hits[0]["role"] == "unknown"
+                               and hits[0]["turn"] is None and hits[0]["ambiguous"]
+                               and hits[0]["candidate_turns"] == [3, 5], "searchable ambiguity")
+                    else:
+                        expect(not hits, "no guessed attribution")
+    wrapped = gap.replace("onlyuser", "onlyuser\n~~~md" + marker + "again\n~~~")
+    meta, turns = search.parse_markdown(wrapped)
+    expect(not meta.get("ambiguous") and turns[1]["turn"] == 5 and "again" in turns[1]["user"],
+           "fenced marker stays literal")
+    duplicate = gap + marker.replace("Turn 3", "Turn 5") + "other\n\n**Assistant:**\n\nreply"
+    meta, turns = search.parse_markdown(duplicate)
+    expect(meta.get("ambiguous") and len(turns) == 1, "two complete competing turns")
+    quoted = gap.replace("alpha", "alpha" + marker + "quotedword\n\n**Assistant:**\n\nquotedanswer")
+    meta, turns = search.parse_markdown(quoted)
+    expect([t["turn"] for t in turns] == [1, 5] and turns[0]["assistant"] == "alpha"
+           and "quotedword" in turns.unknown[0][0] and turns[1]["user"] == "onlyuser",
+           "an isolated complete example between two gaps has no reliable speaker")
+    intact, _ = gap_fixture()
+    example = "alpha" + marker.replace("Turn 3", "Turn 42") + "quotedword\n\n**Assistant:**\n\nquotedanswer"
+    warnings = Counter()
+    _, turns = search.parse_markdown(intact.replace("alpha", example), warnings)
+    expect(not warnings and len(turns) == 3 and turns[0]["assistant"] == example,
+           "complete out-of-range example in an intact archive")
+
+
+def test_structured(home):
+    view = home / "demo.md"
+    path = home / "demo.chat.jsonl"
+    marker = "\n\n## Turn 3\n\n**User:**\n\nquotedword\n\n**Assistant:**\n\nquotedanswer"
+    turns = [dict(user="onlyuser" + marker, assistant=["progress", "gamma"]),
+             dict(user="token " + KEY, assistant=["reply"]),
+             dict(user="last", assistant=["alpha" + marker]),
+             dict(user="x" * 60001, assistant=["neverwritten"])]
+    with mock.patch.dict(os.environ, CHAT_EXPORT_V2="1"):
+        common.write_archive(view, "demo", "synthetic", turns)
+    rows = path.read_bytes().splitlines(keepends=True)
+    expect(json.loads(rows[1])["assistant"] == ["progress", "gamma"], "reply boundaries")
+    for f in (view, path):
+        expect(not f.stat().st_mode & 0o077 and KEY not in f.read_text()
+               and "neverwritten" not in f.read_text(), "private redacted skip")
+    def query(role="all"):
+        return json.loads(invoke_search(home, "--root", str(home), "--json", "--role", role, "quotedword"))
+    def hits(data):
+        return [(m["turn"], m["role"]) for r in data["results"] for m in r["matches"]]
+    data = query()
+    expect(data["stats"]["total_files_scanned"] == 1 and not data["stats"]["warnings"]
+           and hits(data) == [(1, "user"), (3, "assistant")], "one session from two files")
+    expect(hits(query("user")) == [(1, "user")] and hits(query("assistant")) == [(3, "assistant")],
+           "embedded role labels are literal")
+    for replacement in (b"", b"bad\n", b"\xff\n", rows[2] * 2):
+        path.write_bytes(rows[0] + rows[1] + replacement + b"".join(rows[3:]))
+        data = query()
+        expect(data["stats"]["warnings"]["incomplete_sessions"] == 1 and
+               hits(data) == [(1, "user"), (3, "assistant")], "independent records survive")
+    path.write_bytes(b"broken\n")
+    expect(not hits(query()), "no stale fallback")
+    path.write_bytes(b"".join(rows))
+    view.write_text("stale")
+    expect(query()["stats"]["warnings"]["missing_or_stale_views"] == 1, "stale view")
+    with mock.patch.dict(os.environ, CHAT_EXPORT_V2="1"):
+        common.write_archive(view, "demo", "synthetic", turns)
+    path.unlink()
+    expect(query()["stats"]["warnings"]["missing_authoritative_files"] == 1, "missing authority")
+
+
 def test_search_dates(home):
     early = "2026-10-02T01:59:59.999999998+02:00"
     late = "2026-10-01T23:59:59.999999999Z"
@@ -517,8 +697,9 @@ def main():
     expect(sys.dont_write_bytecode, "test runner must disable bytecode writes")
     for test in (test_redaction, test_claude, test_codex_rollout_keeps_final_answer, test_codex_thread_history,
                  test_cursor_app, test_grok, test_export_all, test_search_roundtrip, test_search,
-                 test_search_turns, test_search_dates, test_search_entries, test_search_output,
-                 test_cleaner, test_dossier, test_stats, test_audit, test_timeline):
+                 test_search_turns, test_search_gap, test_search_gap_examples,
+                 test_search_ambiguity, test_structured, test_search_dates, test_search_entries, test_search_output,
+                 test_cleaner, test_dossier, test_stats, test_audit, test_timeline, test_structured_readers):
         with tempfile.TemporaryDirectory() as tmp:
             test(Path(tmp).resolve())
     print("CHAT_EXPORT_TEST_OK")

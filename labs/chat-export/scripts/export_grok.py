@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import DEST_ROOT, Watermark, file_sig, group_turns, render  # noqa: E402
+from common import DEST_ROOT, Watermark, file_sig, group_turns, write_archive  # noqa: E402
 
 BLOB_DIR = Path.home() / "Library/Application Support/Grok Bot/sand-client-persistence"
 DEST = DEST_ROOT / "grok"
@@ -102,8 +102,8 @@ def main(argv=None):
             when = dt.datetime.fromtimestamp(first / 1000).isoformat(timespec="seconds") if first else ""
             if not args.dry_run:
                 args.dest.mkdir(parents=True, exist_ok=True)
-                (args.dest / f"{when[:10] or 'undated'}-{conv_id}.md").write_text(render(
-                    "grok-bot", conv_id, turns, timestamp=when, source_file=str(blob)), encoding="utf-8")
+                write_archive((args.dest / f"{when[:10] or 'undated'}-{conv_id}.md"),
+                    "grok-bot", conv_id, turns, timestamp=when, source_file=str(blob))
             written += 1
         mark.mark(str(blob), sig)
     if not args.dry_run:

@@ -20,6 +20,7 @@ from pathlib import Path
 
 import common
 import dossier
+import search
 from search import fields, matches_filters, parse_markdown, parse_timestamp
 
 METRICS = ("sessions", "messages", "user_messages", "assistant_messages", "words", "chars")
@@ -132,6 +133,7 @@ def candidates(directory, relative, warnings, protected, on_error=None):
         if on_error:
             on_error(relative, "unreadable_directories")
         return
+    names = {entry.name for entry in ordered}
     for entry in ordered:
         path = relative / entry.name
         try:
@@ -151,7 +153,10 @@ def candidates(directory, relative, warnings, protected, on_error=None):
                     yield from candidates(child, path, warnings, protected, on_error)
                 finally:
                     os.close(child)
-            elif entry.name.lower().endswith(".md") and entry.is_file(follow_symlinks=False):
+            elif entry.is_file(follow_symlinks=False) and (
+                    entry.name.endswith(".chat.jsonl") or
+                    (entry.name.endswith(".md") and path.with_suffix(".chat.jsonl").name not in names)
+                    or (entry.name.lower().endswith(".md") and not entry.name.endswith(".md"))):
                 yield directory, path
         except OSError:
             warnings["unreadable_entries"] += 1
@@ -178,10 +183,23 @@ def archive_inputs(args, warnings):
                 yield None, Path(root.name)
 
 
+def decode(directory, path, data, parsed):
+    if path.name.endswith(".chat.jsonl"):
+        meta, turns = search.parse_v2(data, parsed, search.view_bytes(path, directory, 64 << 20))
+        return meta, turns, {k for k, v in meta.items() if isinstance(v, str) and re.match(r"^\s*\t", v)}
+    text = data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    if search.is_view(text):
+        parsed["missing_authoritative_files"] += 1
+        raise ValueError("missing structured archive")
+    guards = validate_header(text)
+    return (*parse_markdown(text, parsed), guards)
+
+
 def read_sessions(args, warnings, totals):
     seen = set()
     for directory, path in archive_inputs(args, warnings):
         totals["files_scanned"] += 1
+        parsed = Counter()
         try:
             if directory is None:
                 raise ValueError
@@ -194,20 +212,19 @@ def read_sessions(args, warnings, totals):
             if not stat.S_ISREG(info.st_mode):
                 raise ValueError
             fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-            with os.fdopen(fd, encoding="utf-8-sig") as stream:
+            with os.fdopen(fd, "rb") as stream:
                 if not os.path.samestat(info, os.fstat(fd)):
                     raise ValueError
-                parsed = Counter()
-                text = stream.read()
-                guards = validate_header(text)
-                meta, turns = parse_markdown(text, parsed)
+                meta, turns, guards = decode(directory, path, stream.read(), parsed)
         except (OSError, ValueError):
+            warnings.update(parsed)
             warnings["invalid_or_unreadable_files"] += 1
             continue
         stamp = parse_timestamp(meta["timestamp"])
         if matches_filters(meta, stamp, args):
             warnings.update(parsed)
-            yield stamp, meta, turns, str(path), guards
+            if not search.repeated_copy(turns, seen, warnings):
+                yield stamp, meta, turns, str(path), guards
 
 
 class MetadataCleaner(dossier.Cleaner):
@@ -363,12 +380,14 @@ def validate_paths(args):
         path = Path(value).expanduser().absolute()
         if not value or any(p.is_symlink() for p in (*reversed(path.parents), path)):
             raise ValueError
+        if path.name.endswith(".md") and path.is_file() and os.path.lexists(path.with_suffix(".chat.jsonl")):
+            path = path.with_suffix(".chat.jsonl")
         info = path.lstat()
         path = Path(os.path.normpath(path))
         if stat.S_ISDIR(info.st_mode):
             args.parents[path] = identity(info)
             args.directories.add(path)
-        elif not stat.S_ISREG(info.st_mode) or not path.name.lower().endswith(".md"):
+        elif not stat.S_ISREG(info.st_mode) or not (path.name.lower().endswith(".md") or path.name.endswith(".chat.jsonl")):
             raise ValueError
         else:
             args.parents[path.parent] = identity(path.parent.lstat())
@@ -439,7 +458,7 @@ def write_output(args, data):
 def main(argv=None):
     parser = dossier.Parser(description=__doc__, allow_abbrev=False)
     parser.set_defaults(cwd=[], no_redact=False, mask_pii=False)
-    parser.add_argument("paths", nargs="*", metavar="PATH", help="archive directories or Markdown files")
+    parser.add_argument("paths", nargs="*", metavar="PATH", help="archive directories, Markdown or .chat.jsonl files")
     parser.add_argument("--source", action="append", default=[], help="repeat or separate by commas")
     parser.add_argument("--since", help="inclusive ISO date or timestamp")
     parser.add_argument("--until", help="inclusive ISO date or timestamp")

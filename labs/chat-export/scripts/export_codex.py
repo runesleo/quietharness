@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import DEST_ROOT, Watermark, file_sig, group_turns, render  # noqa: E402
+from common import DEST_ROOT, Watermark, file_sig, group_turns, write_archive  # noqa: E402
 
 CODEX_HOME = Path.home() / ".codex"
 DEST = DEST_ROOT / "codex"
@@ -129,9 +129,9 @@ def export_threads(dest, mark, dry_run, thread_db, state_db):
         date = dt.datetime.fromtimestamp(created).strftime("%Y-%m-%d") if created else "undated"
         if not dry_run:
             (dest / "threads").mkdir(parents=True, exist_ok=True)
-            (dest / "threads" / f"{date}-{tid}.md").write_text(render(
+            write_archive((dest / "threads" / f"{date}-{tid}.md"),
                 "codex-thread", tid, turns, title=(meta.get("title") or "").replace("\n", " "),
-                timestamp=date, cwd=meta.get("cwd") or "", source_file=f"{thread_db}#{tid}"), encoding="utf-8")
+                timestamp=date, cwd=meta.get("cwd") or "", source_file=f"{thread_db}#{tid}")
         written += 1
     for tid in changed:
         mark.mark(f"thread:{tid}", sigs[tid])
@@ -181,9 +181,9 @@ def main(argv=None):
                 out = args.dest / f"{date}-{(meta.get('session_id') or 'nosid')[:8]}-{rollout_id}.md"
                 if out.exists() and rendered_source(out) != str(f):
                     out = out.with_name(out.stem + "-" + hashlib.sha1(str(f).encode()).hexdigest()[:6] + ".md")
-                out.write_text(render("codex", meta.get("session_id") or f.stem, turns,
+                write_archive(out, "codex", meta.get("session_id") or f.stem, turns,
                                       timestamp=meta.get("timestamp") or "", cwd=meta.get("cwd") or "",
-                                      source_file=str(f)), encoding="utf-8")
+                                      source_file=str(f))
             written += 1
         else:
             skipped += 1
